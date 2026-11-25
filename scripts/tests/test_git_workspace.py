@@ -6,7 +6,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -113,6 +115,220 @@ class GitWorkspaceTest(unittest.TestCase):
                 specification["allowedPaths"] = ["parent.txt"]
             repositories.append(specification)
         return {"repositories": repositories, "protected": []}
+
+    def publish_policy(self, *, protected=()):
+        document = self.policy()
+        document["sessionPublish"] = [entry["label"] for entry in self.selection["repositories"]]
+        document["protected"] = list(protected)
+        path = self.base / "publish-policy.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def publish_source(self, entry, name, *, baseline=None):
+        root = self.workspace / entry["root"]
+        branch = "session/" + name
+        source = self.base / name
+        baseline = baseline or entry["head"]
+        self.command(root, "worktree", "add", "--quiet", "-b", branch, str(source), baseline)
+        return source, branch, baseline
+
+    def publish_commit(self, source, value, path="source.txt"):
+        (source / path).write_text(value + "\n", encoding="utf-8", newline="\n")
+        self.command(source, "add", "--", path)
+        self.command(source, "commit", "--quiet", "-m", value)
+        return self.command(source, "rev-parse", "HEAD")
+
+    def publish_selection(self, entry, source, branch, baseline, *, pins=None):
+        head = self.command(source, "rev-parse", "HEAD")
+        return {
+            "label": entry["label"], "source": source.as_posix(), "branch": branch, "head": head,
+            "remote": entry["remote"], "destination": entry["branch"], "remoteBefore": baseline,
+            "outgoing": self.command(source, "rev-list", "--reverse", f"{baseline}..{head}").splitlines(),
+            "pins": pins or {},
+        }
+
+    def publisher(self, selection, policy, git=None):
+        return delivery.SessionPublish(
+            self.workspace, Path(selection["source"]), selection["label"], selection, git or self.git, policy
+        )
+
+    def test_publishes_exact_session_commit_without_touching_canonical_or_session_source(self):
+        root, entry = self.repository("child")
+        other, _ = self.repository("other")
+        source, branch, baseline = self.publish_source(entry, "independent")
+        intended = self.publish_commit(source, "Session only")
+        self.command(source, "tag", "-a", "private-tag", "-m", "do not push")
+        self.command(source, "config", "push.followTags", "true")
+        (root / "source.txt").write_text("Canonical dirty\n", encoding="utf-8")
+        (source / "source.txt").write_text("Unapproved session change\n", encoding="utf-8")
+        self.command(source, "add", "--", "source.txt")
+        index = Path(self.command(root, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        canonical_index = index.read_bytes()
+        refs = {path: self.command(path, "show-ref") for path in (root, other)}
+        session_status = self.command(source, "status", "--porcelain=v1")
+        route = self.publisher(self.publish_selection(entry, source, branch, baseline), self.publish_policy())
+        self.assertEqual(route.preview()["status"], "publish-reviewed")
+        self.assertFalse(route.control.exists())
+        self.assertEqual(route.publish()["commit"], intended)
+        self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{intended}\trefs/heads/main")
+        self.assertEqual(index.read_bytes(), canonical_index)
+        self.assertEqual((root / "source.txt").read_text(encoding="utf-8"), "Canonical dirty\n")
+        self.assertEqual(self.command(source, "status", "--porcelain=v1"), session_status)
+        self.assertEqual({path: self.command(path, "show-ref") for path in refs}, refs)
+        self.assertFalse(route.control.exists())
+
+    def test_session_publish_checks_eligibility_identity_scope_and_reviewed_baseline(self):
+        root, entry = self.repository("child")
+        other, _ = self.repository("other")
+        source, branch, baseline = self.publish_source(entry, "reviewed")
+        self.publish_commit(source, "Protected authority", path="guarded.txt")
+        self.command(source, "revert", "--no-edit", "HEAD")
+        selection = self.publish_selection(entry, source, branch, baseline)
+        policy = self.publish_policy(protected=[{"root": "child", "paths": ["guarded.txt"]}])
+        with self.assertRaisesRegex(delivery.DeliveryError, "protected source authority"):
+            self.publisher(selection, policy).publish()
+        with self.assertRaisesRegex(delivery.DeliveryError, "not a linked worktree"):
+            self.publisher({**selection, "source": other.as_posix()}, policy)
+        with self.assertRaisesRegex(delivery.DeliveryError, "destination differs"):
+            self.publisher({**selection, "remote": str(self.base / "other.git")}, policy)
+        with self.assertRaisesRegex(delivery.DeliveryError, "branch or HEAD changed"):
+            self.publisher({**selection, "branch": "session/replacement"}, policy).publish()
+        with self.assertRaisesRegex(delivery.DeliveryError, "approved range"):
+            self.publisher({**selection, "outgoing": [selection["head"]]}, policy).publish()
+        with self.assertRaisesRegex(delivery.DeliveryError, "baseline changed"):
+            self.publisher({**selection, "remoteBefore": selection["head"]}, policy).publish()
+        document = json.loads(policy.read_text(encoding="utf-8"))
+        document["sessionPublish"] = ["other"]
+        policy.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "not enabled"):
+            self.publisher(selection, policy)
+        self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{baseline}\trefs/heads/main")
+
+    def test_same_store_and_disjoint_sessions_do_not_wait_for_paused_remote_push(self):
+        root, entry = self.repository("child")
+        _other, other_entry = self.repository("other")
+        policy = self.publish_policy()
+        reached_push = threading.Event()
+        release_push = threading.Event()
+
+        def pause(command, **options):
+            if "push" in command:
+                self.assertFalse(reached_push.is_set())
+                reached_push.set()
+                self.assertTrue(release_push.wait(45), "Competing sessions did not finish")
+            return subprocess.run(command, **options)
+
+        routes = []
+        for selected, name in ((entry, "paused"), (entry, "winner"), (other_entry, "disjoint")):
+            source, branch, baseline = self.publish_source(selected, name)
+            self.publish_commit(source, name)
+            selection = self.publish_selection(selected, source, branch, baseline)
+            routes.append(self.publisher(selection, policy, delivery.Git(self.executable, runner=pause) if not routes else None))
+        paused, winner, disjoint = routes
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            original = executor.submit(paused.publish)
+            try:
+                self.assertTrue(reached_push.wait(30), "First session never reached the remote phase")
+                with self.assertRaisesRegex(delivery.DeliveryError, "session publish covers"):
+                    with delivery.git_guard(self.git, [root]):
+                        self.fail("Legacy guard overlapped session ownership")
+                self.assertEqual(disjoint.publish()["status"], "session-published")
+                self.assertEqual(winner.publish()["status"], "session-published")
+            finally:
+                release_push.set()
+            with self.assertRaisesRegex(delivery.DeliveryError, "Git push failed"):
+                original.result()
+        observed = paused.inspect()
+        self.assertEqual(observed["status"], "drifted")
+        self.assertEqual(observed["remoteHead"], winner.repository.head)
+        with self.assertRaisesRegex(delivery.DeliveryError, "exact observed drift"):
+            paused.publish(close_drift=paused.repository.head)
+        self.assertEqual(paused.publish(close_drift=winner.repository.head)["status"], "closed-as-drift")
+        self.assertFalse(paused.control.exists())
+
+    def test_interrupted_legacy_operation_owns_child_even_with_control_at_workspace_root(self):
+        root, entry = self.repository("child")
+        policy = self.publish_policy()
+        source, branch, baseline = self.publish_source(entry, "legacy-overlap")
+        self.publish_commit(source, "Session source")
+        selected = self.publisher(self.publish_selection(entry, source, branch, baseline), policy)
+        entry["paths"] = [{"path": "source.txt", "stage": "worktree"}]
+        (root / "source.txt").write_text("Interrupted legacy source\n", encoding="utf-8", newline="\n")
+        legacy = self.route()
+        with patch.object(legacy, "deliver", side_effect=delivery.DeliveryError("Interrupted")):
+            with self.assertRaisesRegex(delivery.DeliveryError, "Interrupted"):
+                legacy.apply()
+        self.assertTrue(legacy.control_path().is_file())
+        self.assertNotEqual(legacy.control_path().parent, selected.common)
+        with self.assertRaisesRegex(delivery.DeliveryError, "operation covers this repository"):
+            selected.publish()
+        self.assertFalse(selected.control.exists())
+        self.assertEqual(legacy.apply(continue_operation=True)["status"], "delivered")
+        self.assertFalse((selected.common / delivery.LEGACY_POINTER).exists())
+
+    def test_lost_session_push_acknowledgement_is_inspected_and_not_replayed(self):
+        root, entry = self.repository("child")
+        source, branch, baseline = self.publish_source(entry, "lost-ack")
+        self.publish_commit(source, "Reviewed exact intent")
+        pushes = []
+
+        def lose_acknowledgement(command, **options):
+            result = subprocess.run(command, **options)
+            if "push" in command:
+                self.assertEqual(result.returncode, 0)
+                pushes.append(command)
+                return subprocess.CompletedProcess(command, 1, result.stdout, result.stderr)
+            return result
+
+        selection = self.publish_selection(entry, source, branch, baseline)
+        policy = self.publish_policy()
+        git = delivery.Git(self.executable, runner=lose_acknowledgement)
+        with self.assertRaisesRegex(delivery.DeliveryError, "Git push failed"):
+            self.publisher(selection, policy, git).publish()
+        reopened = self.publisher(selection, policy, git)
+        with self.assertRaisesRegex(delivery.DeliveryError, "original intent"):
+            reopened.publish()
+        changed_approval = self.publisher({**selection, "remoteBefore": selection["head"]}, policy)
+        with self.assertRaisesRegex(delivery.DeliveryError, "Original session publish intent differs"):
+            changed_approval.inspect()
+        self.assertEqual(reopened.inspect()["status"], "observed")
+        self.assertEqual(reopened.publish(continuing=True)["status"], "session-published")
+        self.assertEqual(len(pushes), 1)
+        self.assertEqual(self.command(root, "rev-parse", "HEAD"), baseline)
+        self.assertFalse(reopened.control.exists())
+
+    def test_parent_publish_requires_reviewed_reachable_pins_without_moving_other_pins(self):
+        child, child_entry = self.repository("child")
+        _other, other_entry = self.repository("other")
+        parent = self.parent(["child", "other"])
+        policy = self.publish_policy()
+        unregistered, branch, baseline = self.publish_source(parent, "parent-unregistered")
+        self.command(unregistered, "update-index", "--cacheinfo", f"160000,{child_entry['head']},parent.txt")
+        self.command(unregistered, "commit", "--quiet", "-m", "Unregistered gitlink")
+        unexpected = self.publish_selection(parent, unregistered, branch, baseline)
+        with self.assertRaisesRegex(delivery.DeliveryError, "unregistered gitlinks"):
+            self.publisher(unexpected, policy).publish()
+        parent_source, parent_branch, parent_base = self.publish_source(parent, "parent-pins")
+        child_source, child_branch, child_base = self.publish_source(child_entry, "pin-child")
+        pin = self.publish_commit(child_source, "Reviewed pin")
+        advanced = self.publish_commit(child_source, "Later child revision")
+        self.command(parent_source, "update-index", "--cacheinfo", f"160000,{pin},child")
+        self.command(parent_source, "commit", "--quiet", "-m", "Advance only child pin")
+        selection = self.publish_selection(parent, parent_source, parent_branch, parent_base, pins={"child": pin})
+        with self.assertRaisesRegex(delivery.DeliveryError, "unapproved registered pin"):
+            self.publisher({**selection, "pins": {}}, policy).publish()
+        route = self.publisher(selection, policy)
+        with self.assertRaisesRegex(delivery.DeliveryError, "Git merge-base failed"):
+            route.publish()
+        self.assertFalse(route.control.exists())
+        self.assertEqual(route.remote_head(route.repository), parent_base)
+        child_selection = self.publish_selection(child_entry, child_source, child_branch, child_base)
+        self.assertEqual(self.publisher(child_selection, policy).publish()["commit"], advanced)
+        self.assertEqual(route.publish()["commit"], selection["head"])
+        self.assertEqual(self.command(self.workspace, "rev-parse", "HEAD"), parent_base)
+        self.assertEqual(self.command(child, "rev-parse", "HEAD"), child_base)
+        other = self.command(parent_source, "ls-tree", selection["head"], "--", "other")
+        self.assertEqual(other, f"160000 commit {other_entry['head']}\tother")
 
     @contextmanager
     def held_guard(self, roots):

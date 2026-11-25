@@ -18,6 +18,9 @@ from urllib.parse import urlsplit
 
 REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
+LEGACY_CONTROLS = ("git-workspace-delivery.json", "git-workspace-integration.json")
+SESSION_CONTROL = "git-workspace-session-publish.json"
+LEGACY_POINTER = "git-workspace-legacy-owner.json"
 
 
 class DeliveryError(RuntimeError):
@@ -85,6 +88,26 @@ def canonical(path: Path, *, directory=False, exclusive=False):
     if exclusive and not directory:
         require(info.st_nlink == 1, "Selected input has shared hard links")
     return path
+
+
+def read_document(path):
+    return json.loads(canonical(path, exclusive=True).read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+
+
+def replace_document(path, document):
+    if os.path.lexists(path):
+        canonical(path, exclusive=True)
+    descriptor, name = tempfile.mkstemp(prefix=".git-delivery-", dir=path.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(document, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def portable(value, *, root=False):
@@ -155,7 +178,7 @@ class Git:
         self.executable = canonical(executable)
         self.runner = runner
 
-    def call(self, root, *arguments, allowed=(0,), stdin=None):
+    def call(self, root, *arguments, allowed=(0,), stdin=None, config=()):
         environment = dict(os.environ)
         environment.update({"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"})
         literal_paths = [] if arguments[0] == "check-ignore" else ["--literal-pathspecs"]
@@ -166,6 +189,7 @@ class Git:
                 *literal_paths,
                 "-c",
                 "core.fsmonitor=false",
+                *(argument for setting in config for argument in ("-c", setting)),
                 "-C",
                 str(root),
                 *arguments,
@@ -181,18 +205,41 @@ class Git:
         require(result.returncode in allowed, f"Git {arguments[0]} failed; inspect before continuing")
         return result
 
-    def text(self, root, *arguments):
-        return self.call(root, *arguments).stdout.decode("utf-8", errors="strict").rstrip("\n")
+    def text(self, root, *arguments, config=()):
+        return self.call(root, *arguments, config=config).stdout.decode("utf-8", errors="strict").rstrip("\n")
 
-    def remote_head(self, repository):
+    def remote_head(self, repository, *, endpoint="origin", config=()):
         reference = f"refs/heads/{repository.branch}"
-        output = self.text(repository.root, "ls-remote", "--exit-code", "--refs", "origin", reference)
+        output = self.text(repository.root, "ls-remote", "--exit-code", "--refs", endpoint, reference, config=config)
         fields = output.split("\t")
         require(
             len(fields) == 2 and fields[1] == reference and REVISION.fullmatch(fields[0]),
             "Remote ref is ambiguous",
         )
         return fields[0]
+
+    def outgoing(self, root, baseline, head):
+        self.call(root, "cat-file", "-e", f"{baseline}^{{commit}}")
+        self.call(root, "merge-base", "--is-ancestor", baseline, head)
+        return self.text(root, "rev-list", "--reverse", f"{baseline}..{head}").splitlines()
+
+    def require_origin(self, repository):
+        for arguments in (
+            ("remote", "get-url", "--all", "origin"),
+            ("remote", "get-url", "--push", "--all", "origin"),
+        ):
+            require(
+                self.text(repository.root, *arguments) == repository.remote,
+                "Git destination differs or has multiple URLs",
+            )
+        mirror = self.call(
+            repository.root, "config", "--get", "--bool", "remote.origin.mirror", allowed=(0, 1)
+        )
+        require(
+            mirror.returncode == 1 and not mirror.stdout
+            or mirror.returncode == 0 and mirror.stdout == b"false\n",
+            "Mirror Git destinations are prohibited",
+        )
 
 
 @dataclass
@@ -256,12 +303,24 @@ def git_identity(git, root):
     return common
 
 
-def policy_roots(root, document):
+def require_policy(document):
     require(
-        type(document) is dict and set(document) == {"repositories", "protected"},
+        type(document) is dict
+        and {"repositories", "protected"} <= set(document) <= {"repositories", "protected", "sessionPublish"},
         "Malformed source-delivery policy",
     )
     require(type(document["repositories"]) is list and document["repositories"], "No policy repositories")
+    enabled = document.get("sessionPublish", [])
+    require(
+        type(enabled) is list
+        and all(isinstance(label, str) and LABEL.fullmatch(label) for label in enabled)
+        and len(set(enabled)) == len(enabled),
+        "Malformed session publish eligibility",
+    )
+
+
+def policy_roots(root, document):
+    require_policy(document)
     result = [root]
     for specification in document["repositories"]:
         require(type(specification) is dict and "root" in specification, "Malformed policy repository")
@@ -273,7 +332,7 @@ def policy_roots(root, document):
 
 
 @contextmanager
-def git_guard(git, roots, allowed_control=None):
+def common_guard(git, roots):
     identities = {root: git_identity(git, root) for root in roots}
     common_stores = sorted(set(identities.values()), key=lambda path: os.path.normcase(str(path)))
     with ExitStack() as stack:
@@ -286,20 +345,68 @@ def git_guard(git, roots, allowed_control=None):
             all(git_identity(git, root) == common for root, common in identities.items()),
             "Git registration/common-store identity changed before capture",
         )
-        for common in common_stores:
-            administrations = [common]
-            linked = common / "worktrees"
-            if linked.exists():
-                canonical(linked, directory=True)
-                administrations += [canonical(path, directory=True) for path in linked.iterdir()]
-            for administration in administrations:
-                for name in ("git-workspace-delivery.json", "git-workspace-integration.json"):
-                    control = administration / name
-                    require(
-                        control == allowed_control or not os.path.lexists(control),
-                        "An original Git operation is pending; inspect its owner before continuing",
-                    )
-        yield
+        yield common_stores
+
+
+def git_administrations(common):
+    yield common
+    linked = common / "worktrees"
+    if os.path.lexists(linked):
+        yield from (canonical(path, directory=True) for path in canonical(linked, directory=True).iterdir())
+
+
+def require_no_legacy_owner(common, allowed_control=None):
+    for administration in git_administrations(common):
+        for name in LEGACY_CONTROLS:
+            control = administration / name
+            require(
+                control == allowed_control or not os.path.lexists(control),
+                "An original Git operation is pending; inspect its owner before continuing",
+            )
+    pointer = common / LEGACY_POINTER
+    if not os.path.lexists(pointer):
+        return
+    target = read_document(pointer)
+    require(isinstance(target, str), "Legacy ownership pointer is malformed")
+    control = Path(target)
+    require(control.is_absolute() and control.name in LEGACY_CONTROLS, "Legacy ownership pointer is invalid")
+    if control != allowed_control and os.path.lexists(control):
+        stores = read_document(control.with_suffix(".owners.json"))
+        require(type(stores) is list, "Legacy ownership scope is malformed")
+        require(
+            common.as_posix() not in stores,
+            "An original Git operation covers this repository; inspect its owner before continuing",
+        )
+
+
+@contextmanager
+def git_guard(git, roots, allowed_control=None):
+    with common_guard(git, roots) as stores:
+        for common in stores:
+            require_no_legacy_owner(common, allowed_control)
+            require(
+                not any(os.path.lexists(path / SESSION_CONTROL) for path in git_administrations(common)),
+                "A session publish covers this repository; inspect its owner before continuing",
+            )
+        if allowed_control is None:
+            yield
+            return
+        scope_path = allowed_control.with_suffix(".owners.json")
+        scope = [common.as_posix() for common in stores]
+        if os.path.lexists(allowed_control) and os.path.lexists(scope_path):
+            require(read_document(scope_path) == scope, "Original Git ownership scope differs")
+        replace_document(scope_path, scope)
+        pointers = [common / LEGACY_POINTER for common in stores]
+        try:
+            for pointer in pointers:
+                replace_document(pointer, allowed_control.as_posix())
+            yield
+        finally:
+            if not os.path.lexists(allowed_control):
+                for pointer in pointers:
+                    if os.path.lexists(pointer) and read_document(pointer) == allowed_control.as_posix():
+                        pointer.unlink()
+                scope_path.unlink(missing_ok=True)
 
 
 class Workspace:
@@ -399,10 +506,7 @@ class Workspace:
     @classmethod
     def from_policy(cls, workspace, document, git, message, policy_path=None):
         require(isinstance(message, str) and message.strip(), "All-current delivery requires a message")
-        require(
-            type(document) is dict and set(document) == {"repositories", "protected"},
-            "Malformed source-delivery policy",
-        )
+        require_policy(document)
         require(type(document["repositories"]) is list and document["repositories"], "No policy repositories")
         selection = {"repositories": []}
         eligibility = {}
@@ -501,24 +605,7 @@ class Workspace:
             )
 
     def require_destination(self, repository):
-        for arguments in (
-            ("remote", "get-url", "--all", "origin"),
-            ("remote", "get-url", "--push", "--all", "origin"),
-        ):
-            require(
-                self.git.text(repository.root, *arguments) == repository.remote,
-                "Git destination differs or has multiple URLs",
-            )
-        mirror = self.git.call(
-            repository.root, "config", "--get", "--bool", "remote.origin.mirror", allowed=(0, 1)
-        )
-        require(
-            mirror.returncode == 1
-            and not mirror.stdout
-            or mirror.returncode == 0
-            and mirror.stdout == b"false\n",
-            "Mirror Git destinations are prohibited",
-        )
+        self.git.require_origin(repository)
         require(
             self.git.text(repository.root, "symbolic-ref", "--quiet", "--short", "HEAD") == repository.branch,
             "Selected branch changed or is detached",
@@ -661,9 +748,7 @@ class Workspace:
         )
         require(not any(os.path.lexists(path) for path in paths), "Another Git operation is in progress")
         remote = self.git.remote_head(repository)
-        self.git.call(root, "cat-file", "-e", f"{remote}^{{commit}}")
-        self.git.call(root, "merge-base", "--is-ancestor", remote, expected_head)
-        outgoing = self.git.text(root, "rev-list", "--reverse", f"{remote}..{expected_head}").splitlines()
+        outgoing = self.git.outgoing(root, remote, expected_head)
         if recorded:
             require(remote in (recorded["remoteBefore"], expected_head), "Original remote branch drifted")
             expected_outgoing = (
@@ -784,10 +869,7 @@ class Workspace:
                 isinstance(policy["path"], str) and Path(policy["path"]).is_absolute(),
                 "Original policy path is invalid",
             )
-            require(
-                type(policy["document"]) is dict and set(policy["document"]) == {"repositories", "protected"},
-                "Original caller policy is malformed",
-            )
+            require_policy(policy["document"])
             if self.policy is not None:
                 require(
                     policy["document"] == self.policy and policy["path"] == str(self.policy_path),
@@ -1228,6 +1310,289 @@ def policy_command(arguments, git):
     with git_guard(git, policy_roots(root, document), control_file):
         route = selected_route()
         return route.apply(continue_operation=arguments.continue_operation, lock_held=True)
+
+
+class SessionPublish:
+    endpoint = "rgm-session-publish"
+
+    def __init__(self, workspace, source, label, selection, git, policy_path):
+        self.root = canonical(workspace, directory=True)
+        self.git = git
+        self.selection = selection
+        self.policy_path = policy_path
+        self.policy = read_document(policy_path)
+        require_policy(self.policy)
+        self.specifications = {}
+        for entry in self.policy["repositories"]:
+            required = {"label", "root", "remote", "branch"}
+            require(
+                type(entry) is dict and required <= set(entry) <= required | {"gitlinks", "allowedPaths"}
+                and isinstance(entry["label"], str) and LABEL.fullmatch(entry["label"])
+                and entry["label"] not in self.specifications,
+                "Malformed registered publish destination",
+            )
+            portable(entry["root"], root=True)
+            self.specifications[entry["label"]] = entry
+        require(
+            set(self.policy.get("sessionPublish", [])) <= self.specifications.keys()
+            and label in self.policy.get("sessionPublish", []),
+            "Repository is not enabled for session publish",
+        )
+        specification = self.specifications[label]
+        require(
+            type(selection) is dict
+            and set(selection) == {"label", "source", "branch", "head", "remote", "destination", "remoteBefore", "outgoing", "pins"}
+            and selection["label"] == label
+            and isinstance(selection["source"], str) and Path(selection["source"]) == source
+            and selection["remote"] == specification["remote"]
+            and selection["destination"] == specification["branch"],
+            "Reviewed source or destination differs from the selected repository",
+        )
+        require(
+            isinstance(selection["branch"], str) and selection["branch"]
+            and selection["branch"] != specification["branch"]
+            and all(isinstance(selection[key], str) and REVISION.fullmatch(selection[key]) for key in ("head", "remoteBefore"))
+            and type(selection["outgoing"]) is list and selection["outgoing"]
+            and all(isinstance(commit, str) and REVISION.fullmatch(commit) for commit in selection["outgoing"])
+            and selection["outgoing"][-1] == selection["head"],
+            "Publish needs a feature branch, exact baseline and reviewed outgoing commits",
+        )
+        self.branch = selection["branch"]
+        self.before = selection["remoteBefore"]
+        self.target = self.policy_root(specification)
+        self.repository = self.destination(specification, canonical(source, directory=True), selection["head"])
+        self.common = git_identity(git, self.target)
+        self.administration = self.source_identity()
+        self.control = self.administration / SESSION_CONTROL
+        self.intent = {
+            "selection": selection,
+            "policy": {"path": policy_path.as_posix(), "document": self.policy},
+            "common": self.common.as_posix(),
+            "administration": self.administration.as_posix(),
+        }
+        self.gitlinks = specification.get("gitlinks", {})
+        self.pins = selection["pins"]
+        require(type(self.gitlinks) is dict and type(self.pins) is dict, "Malformed parent pin selection")
+        for path, child_label in self.gitlinks.items():
+            require(
+                isinstance(child_label, str) and child_label in self.specifications and child_label != label
+                and self.specifications[child_label]["root"] == portable(path),
+                "Parent gitlink differs from the registered child",
+            )
+        require(
+            self.pins.keys() <= self.gitlinks.keys()
+            and all(isinstance(commit, str) and REVISION.fullmatch(commit) for commit in self.pins.values()),
+            "Every approved pin must name a registered child and full commit",
+        )
+        self.allowed = specification.get("allowedPaths")
+        if self.allowed is not None:
+            require(type(self.allowed) is list, "Malformed source eligibility")
+            self.allowed = {portable(path) for path in self.allowed} | self.gitlinks.keys()
+        require(not self.gitlinks or self.allowed is not None, "Parent source eligibility must be explicit")
+        self.protected = self.protected_paths(specification["root"])
+
+    def policy_root(self, specification):
+        path = canonical(self.root / specification["root"], directory=True)
+        require(path.is_relative_to(self.root), "Registered repository escapes the policy workspace")
+        return path
+
+    def destination(self, specification, root, head=""):
+        branch = specification["branch"]
+        require(isinstance(branch, str) and branch, "Registered destination branch is invalid")
+        self.git.call(root, "check-ref-format", f"refs/heads/{branch}")
+        return Repository(specification["label"], root, safe_remote(specification["remote"]), branch, head, [], {}, "")
+
+    def source_identity(self):
+        root = self.repository.root
+        require(
+            root != self.target and git_identity(self.git, root) == self.common,
+            "Source is not a linked worktree of the registered repository",
+        )
+        administration = canonical(Path(self.git.text(root, "rev-parse", "--absolute-git-dir")), directory=True)
+        require(administration.parent == self.common / "worktrees", "Source needs its own Git administration")
+        return administration
+
+    def protected_paths(self, relative):
+        paths = {".gitmodules"} if self.gitlinks else set()
+        require(type(self.policy["protected"]) is list, "Malformed protected source inputs")
+        for entry in self.policy["protected"]:
+            require(type(entry) is dict and set(entry) == {"root", "paths"}, "Malformed protected source")
+            if portable(entry["root"], root=True) == relative:
+                require(type(entry["paths"]) is list, "Malformed protected paths")
+                paths.update(portable(path) for path in entry["paths"])
+        if self.policy_path.is_relative_to(self.target):
+            paths.add(self.policy_path.relative_to(self.target).as_posix())
+        return {path.casefold() for path in paths}
+
+    def require_source(self):
+        root = self.repository.root
+        require(
+            self.source_identity() == self.administration and read_document(self.policy_path) == self.policy,
+            "Source registration or caller policy changed",
+        )
+        require(
+            self.git.text(root, "symbolic-ref", "--quiet", "HEAD") == f"refs/heads/{self.branch}"
+            and self.git.text(root, "rev-parse", "--verify", "HEAD") == self.repository.head,
+            "Reviewed source branch or HEAD changed",
+        )
+
+    def endpoint_config(self, repository):
+        self.git.require_origin(repository)
+        existing = self.git.call(
+            repository.root, "config", "--get-regexp", rf"^remote\.{self.endpoint}\.", allowed=(0, 1)
+        )
+        require(existing.returncode == 1, "Session publish endpoint must not exist in Git configuration")
+        config = (
+            f"remote.{self.endpoint}.url={repository.remote}",
+            f"remote.{self.endpoint}.pushurl={repository.remote}",
+        )
+        require(
+            self.git.text(repository.root, "ls-remote", "--get-url", self.endpoint, config=config) == repository.remote,
+            "Session publish endpoint was redirected",
+        )
+        return config
+
+    def remote_head(self, repository):
+        return self.git.remote_head(repository, endpoint=self.endpoint, config=self.endpoint_config(repository))
+
+    def paths(self, command, *arguments):
+        result = self.git.call(
+            self.repository.root, command, "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--ignore-submodules=none", "--name-only", "-z", *arguments,
+        ).stdout.decode("utf-8")
+        require(not result or result.endswith("\0"), "Committed path selection is ambiguous")
+        return {portable(path) for path in result.split("\0")[:-1]}
+
+    def verify_parent_paths(self, commit, paths):
+        if not self.gitlinks:
+            return
+        for path in paths:
+            observed = self.git.text(self.repository.root, "ls-tree", "-z", commit, "--", path)
+            if path in self.gitlinks:
+                require(path in self.pins, "An unapproved registered pin changed")
+                require(observed == f"160000 commit {self.pins[path]}\t{path}\0", "Committed pin differs from approval")
+            else:
+                require(
+                    not observed or observed.startswith(("100644 blob ", "100755 blob ")),
+                    "Parent source paths cannot introduce unregistered gitlinks or links",
+                )
+
+    def review(self, *, pins_only=False):
+        root = self.repository.root
+        head = self.repository.head
+        if not pins_only:
+            if self.git.outgoing(root, self.before, head) != self.selection["outgoing"]:
+                raise DeliveryError("Outgoing commits differ from the approved range")
+            for commit in self.selection["outgoing"]:
+                paths = self.paths("diff-tree", "--root", "-r", "-m", "--no-commit-id", commit)
+                require(
+                    not {path.casefold() for path in paths} & self.protected,
+                    "Outgoing commits change protected source authority",
+                )
+                require(self.allowed is None or paths <= self.allowed, "Outgoing parent/source path is not eligible")
+                self.verify_parent_paths(commit, paths)
+            changed = self.paths("diff", self.before, head, "--") & self.gitlinks.keys()
+            require(changed == self.pins.keys(), "Approved pins must match exactly the changed gitlinks")
+            self.verify_parent_paths(head, changed)
+        for path, pin in self.pins.items():
+            child = self.specifications[self.gitlinks[path]]
+            repository = self.destination(child, self.policy_root(child))
+            git_identity(self.git, repository.root)
+            tip = self.remote_head(repository)
+            if tip != pin:
+                self.git.call(repository.root, "merge-base", "--is-ancestor", pin, tip)
+
+    def original(self):
+        if not os.path.lexists(self.control):
+            return False
+        require(read_document(self.control) == self.intent, "Original session publish intent differs")
+        return True
+
+    def result(self, status, tip):
+        return {
+            "status": status,
+            "label": self.repository.label,
+            "commit": self.repository.head,
+            "remoteBefore": self.before,
+            "remoteHead": tip,
+        }
+
+    def inspect(self):
+        require(self.original(), "No original session publish exists")
+        remote = self.remote_head(self.repository)
+        state = "observed" if remote == self.repository.head else "unchanged" if remote == self.before else "drifted"
+        return self.result(state, remote)
+
+    def preview(self):
+        require(not self.original(), "Inspect the original session publish before continuing")
+        self.require_source()
+        require(self.remote_head(self.repository) == self.before, "Reviewed remote baseline changed")
+        self.review()
+        return self.result("publish-reviewed", self.before)
+
+    def publish(self, *, continuing=False, close_drift=None):
+        with operation_lock(self.control.with_suffix(".lock")):
+            original = self.original()
+            require(original == (continuing or close_drift is not None), "Inspect the original intent or start a new publish")
+            if close_drift is not None:
+                require(self.source_identity() == self.administration, "Original source worktree changed")
+                remote = self.remote_head(self.repository)
+                require(
+                    remote == close_drift and remote not in (self.before, self.repository.head),
+                    "Only the exact observed drift can close this intent",
+                )
+                self.control.unlink()
+                return self.result("closed-as-drift", remote)
+            self.require_source()
+            remote = self.remote_head(self.repository)
+            if continuing and remote == self.repository.head:
+                self.review(pins_only=True)
+                self.control.unlink()
+                return self.result("session-published", remote)
+            require(remote == self.before, "Reviewed remote baseline changed; inspect without replay")
+            self.review()
+            with common_guard(self.git, [self.repository.root]) as stores:
+                require(stores == [self.common], "Original Git common store changed")
+                require_no_legacy_owner(self.common)
+                if not original:
+                    replace_document(self.control, self.intent)
+            self.require_source()
+            require(self.remote_head(self.repository) == self.before, "Remote drifted before push; inspect without replay")
+            self.git.call(
+                self.repository.root, "push", "--no-follow-tags", "--recurse-submodules=no", self.endpoint,
+                f"{self.repository.head}:refs/heads/{self.repository.branch}",
+                config=self.endpoint_config(self.repository),
+            )
+            observed = self.remote_head(self.repository)
+            require(observed == self.repository.head, "Remote did not confirm the intended commit; inspect without replay")
+            self.control.unlink()
+            return self.result("session-published", observed)
+
+
+def session_publish_command(arguments, git):
+    require(
+        arguments.policy is not None and arguments.selection is not None
+        and arguments.source_worktree is not None and arguments.repository is not None,
+        "Session publish requires a trusted policy, registered source and exact selection",
+    )
+    require(not arguments.confirm_all_current and arguments.message is None, "Session publish never stages or commits")
+    require(
+        sum((arguments.confirm, arguments.dry_run, arguments.inspect_session)) == 1
+        and (not (arguments.continue_operation or arguments.close_drift) or arguments.confirm)
+        and not (arguments.continue_operation and arguments.close_drift),
+        "Choose read-only review/inspection or explicitly confirm the original publish action",
+    )
+    root = canonical(arguments.workspace, directory=True)
+    require(not arguments.selection.is_relative_to(root), "Selection must remain outside the workspace")
+    require(arguments.close_drift is None or REVISION.fullmatch(arguments.close_drift), "Observed drift is invalid")
+    route = SessionPublish(
+        root, arguments.source_worktree, arguments.repository, read_document(arguments.selection), git, arguments.policy
+    )
+    if arguments.inspect_session:
+        return route.inspect()
+    if arguments.dry_run:
+        return route.preview()
+    return route.publish(continuing=arguments.continue_operation, close_drift=arguments.close_drift)
 
 
 class Integration(Workspace):
@@ -1683,7 +2048,7 @@ def integration_command(arguments, git):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=("review", "apply", "inspect", "integrate", "inspect-integration")
+        "operation", choices=("review", "apply", "inspect", "integrate", "inspect-integration", "publish-session")
     )
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--selection", type=Path)
@@ -1694,8 +2059,20 @@ def main(arguments=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--continue", dest="continue_operation", action="store_true")
     parser.add_argument("--confirm", action="store_true")
+    parser.add_argument("--source-worktree", type=Path)
+    parser.add_argument("--repository")
+    parser.add_argument("--inspect-session", action="store_true")
+    parser.add_argument("--close-drift")
     arguments = parser.parse_args(arguments)
     try:
+        if arguments.operation == "publish-session":
+            result = session_publish_command(arguments, Git(arguments.git))
+            print(json.dumps(result, sort_keys=True))
+            return 0
+        require(
+            not (arguments.source_worktree or arguments.repository or arguments.inspect_session or arguments.close_drift),
+            "Session publish options require publish-session",
+        )
         if arguments.operation in {"integrate", "inspect-integration"}:
             result = integration_command(arguments, Git(arguments.git))
             print(json.dumps(result, sort_keys=True))

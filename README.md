@@ -167,6 +167,44 @@ prevented. Adopt only after affected older owners have finished or reconciled th
 controls; do not activate competing old/new protocols or take over their state. Authority changes
 retain reviewed integration/delivery approval. Independent editing and build ownership are unchanged.
 
+### Direct Session Publish
+
+An optional `sessionPublish` array in the trusted caller policy lists eligible repository labels;
+absent or empty means disabled. Select one registered linked worktree of that repository and an
+already committed, reviewed feature tip. The selection is one external JSON object with `label`,
+absolute `source`, local `branch`, full `head`, policy `remote` and `destination`, full observed
+`remoteBefore`, exact oldest-first `outgoing` commit IDs, and a `pins` object (empty for a child).
+
+```text
+python -B scripts/git_workspace.py publish-session --workspace <trusted-root> --policy <caller-policy.json> --git <absolute-git> --source-worktree <source> --repository <label> --selection <external-json> --confirm
+```
+
+Use `--dry-run` instead of `--confirm` for optional read-only review. The route checks exact ancestry,
+outgoing history, approved destination, and protected paths. For a parent, `pins` maps every changed
+gitlink path to its exact full SHA; other pins stay unchanged. Each approved SHA must be observed at
+or be locally provable as an ancestor of its registered child branch's live tip. No implicit fetch
+fills missing Git history. Select the parent independently after the child work has landed.
+
+The actual push uses a command-scoped endpoint without a tracking refspec, ordinary fast-forward
+rules and normal hooks. It never advances canonical local branches, commits or stages source, updates
+tracking refs, pushes tags/submodules, or rewrites history. Do not select protected authority changes.
+Remote branch rules still apply. The last remote observation is not a reservation: concurrent
+divergent pushes to the same branch cannot both succeed.
+
+Session intent and the process lock live in the source worktree's Git administration. A short,
+fail-fast common-store admission checks overlapping legacy ownership and installs the session intent
+before releasing the common lock. Different session worktrees may proceed simultaneously even in
+one store. Legacy operations still lock all their selected stores, publish durable ownership of
+their pending controls across those stores, and refuse outstanding session claims they overlap.
+Complete or reconcile older owners before activating the new protocol.
+
+On an interrupted attempt, use `--inspect-session` instead of `--confirm` on the same selection.
+`observed` reports the exact intended tip, `unchanged` the original baseline, and `drifted` a different
+tip. Explicit `--continue --confirm` verifies or continues only the original intent and never repeats
+an observed push. For incompatible drift, `--close-drift <exact-observed-tip> --confirm` closes only
+that intent without claiming delivery. Reconcile in the owned worktree and review a new selection
+separately. Do not remove another worktree's controls or bypass hooks/remote rules.
+
 Focused tests: `python -B -m unittest discover -s scripts/tests -p test_git_workspace.py`.
 They use only synthetic worktrees and local bare remotes; host qualification requires actual execution.
 
