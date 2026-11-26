@@ -9,7 +9,6 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -141,8 +140,13 @@ class GitWorkspaceTest(unittest.TestCase):
     def publish_selection(self, entry, source, branch, baseline, *, pins=None):
         head = self.command(source, "rev-parse", "HEAD")
         return {
-            "label": entry["label"], "source": source.as_posix(), "branch": branch, "head": head,
-            "remote": entry["remote"], "destination": entry["branch"], "remoteBefore": baseline,
+            "label": entry["label"],
+            "source": source.as_posix(),
+            "branch": branch,
+            "head": head,
+            "remote": entry["remote"],
+            "destination": entry["branch"],
+            "remoteBefore": baseline,
             "outgoing": self.command(source, "rev-list", "--reverse", f"{baseline}..{head}").splitlines(),
             "pins": pins or {},
         }
@@ -205,7 +209,7 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{baseline}\trefs/heads/main")
 
     def test_same_store_and_disjoint_sessions_do_not_wait_for_paused_remote_push(self):
-        root, entry = self.repository("child")
+        _root, entry = self.repository("child")
         _other, other_entry = self.repository("other")
         policy = self.publish_policy()
         reached_push = threading.Event()
@@ -223,17 +227,25 @@ class GitWorkspaceTest(unittest.TestCase):
             source, branch, baseline = self.publish_source(selected, name)
             self.publish_commit(source, name)
             selection = self.publish_selection(selected, source, branch, baseline)
-            routes.append(self.publisher(selection, policy, delivery.Git(self.executable, runner=pause) if not routes else None))
+            routes.append(
+                self.publisher(
+                    selection, policy, delivery.Git(self.executable, runner=pause) if not routes else None
+                )
+            )
         paused, winner, disjoint = routes
         with ThreadPoolExecutor(max_workers=1) as executor:
             original = executor.submit(paused.publish)
             try:
                 self.assertTrue(reached_push.wait(30), "First session never reached the remote phase")
-                with self.assertRaisesRegex(delivery.DeliveryError, "session publish covers"):
-                    with delivery.git_guard(self.git, [root]):
-                        self.fail("Legacy guard overlapped session ownership")
+                self.assertEqual(paused.common, winner.common)
+                self.assertNotEqual(paused.administration, winner.administration)
+                original_intent = paused.control.read_bytes()
                 self.assertEqual(disjoint.publish()["status"], "session-published")
                 self.assertEqual(winner.publish()["status"], "session-published")
+                self.assertEqual(original_intent, paused.control.read_bytes())
+                for route in routes:
+                    self.assertFalse(route.control.with_suffix(".lock").exists())
+                    self.assertFalse((route.common / "git-workspace-delivery.lock").exists())
             finally:
                 release_push.set()
             with self.assertRaisesRegex(delivery.DeliveryError, "Git push failed"):
@@ -246,7 +258,7 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(paused.publish(close_drift=winner.repository.head)["status"], "closed-as-drift")
         self.assertFalse(paused.control.exists())
 
-    def test_interrupted_legacy_operation_owns_child_even_with_control_at_workspace_root(self):
+    def test_interrupted_delivery_and_old_sidecars_do_not_block_session_publish(self):
         root, entry = self.repository("child")
         policy = self.publish_policy()
         source, branch, baseline = self.publish_source(entry, "legacy-overlap")
@@ -260,11 +272,34 @@ class GitWorkspaceTest(unittest.TestCase):
                 legacy.apply()
         self.assertTrue(legacy.control_path().is_file())
         self.assertNotEqual(legacy.control_path().parent, selected.common)
-        with self.assertRaisesRegex(delivery.DeliveryError, "operation covers this repository"):
-            selected.publish()
+        pointer = selected.common / "git-workspace-legacy-owner.json"
+        scope = legacy.control_path().with_suffix(".owners.json")
+        pointer.write_text(json.dumps(legacy.control_path().as_posix()), encoding="utf-8")
+        scope.write_text(json.dumps([selected.common.as_posix()]), encoding="utf-8")
+        untouched = {path: path.read_bytes() for path in (legacy.control_path(), pointer, scope)}
+        self.assertEqual(selected.repository.head, selected.publish()["remoteHead"])
+        self.assertEqual(untouched, {path: path.read_bytes() for path in untouched})
+        self.assertEqual(self.command(root, "rev-parse", "HEAD"), baseline)
         self.assertFalse(selected.control.exists())
-        self.assertEqual(legacy.apply(continue_operation=True)["status"], "delivered")
-        self.assertFalse((selected.common / delivery.LEGACY_POINTER).exists())
+
+    def test_session_publish_does_not_overwrite_an_intent_that_appears_before_capture(self):
+        root, entry = self.repository("child")
+        source, branch, baseline = self.publish_source(entry, "intent-collision")
+        self.publish_commit(source, "Reviewed publish")
+        route = self.publisher(self.publish_selection(entry, source, branch, baseline), self.publish_policy())
+        original_review = route.review
+
+        def capture_earlier_intent():
+            original_review()
+            route.control.write_text('{"earlier":"intent"}\n', encoding="utf-8", newline="\n")
+
+        with (
+            patch.object(route, "review", side_effect=capture_earlier_intent),
+            self.assertRaisesRegex(delivery.DeliveryError, "original Git operation exists"),
+        ):
+            route.publish()
+        self.assertEqual({"earlier": "intent"}, delivery.read_document(route.control))
+        self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{baseline}\trefs/heads/main")
 
     def test_lost_session_push_acknowledgement_is_inspected_and_not_replayed(self):
         root, entry = self.repository("child")
@@ -314,7 +349,9 @@ class GitWorkspaceTest(unittest.TestCase):
         advanced = self.publish_commit(child_source, "Later child revision")
         self.command(parent_source, "update-index", "--cacheinfo", f"160000,{pin},child")
         self.command(parent_source, "commit", "--quiet", "-m", "Advance only child pin")
-        selection = self.publish_selection(parent, parent_source, parent_branch, parent_base, pins={"child": pin})
+        selection = self.publish_selection(
+            parent, parent_source, parent_branch, parent_base, pins={"child": pin}
+        )
         with self.assertRaisesRegex(delivery.DeliveryError, "unapproved registered pin"):
             self.publisher({**selection, "pins": {}}, policy).publish()
         route = self.publisher(selection, policy)
@@ -329,33 +366,6 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.command(child, "rev-parse", "HEAD"), child_base)
         other = self.command(parent_source, "ls-tree", selection["head"], "--", "other")
         self.assertEqual(other, f"160000 commit {other_entry['head']}\tother")
-
-    @contextmanager
-    def held_guard(self, roots):
-        code = "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import git_workspace as owner\nwith owner.git_guard(owner.Git(Path(sys.argv[2])),[Path(value) for value in json.loads(sys.argv[3])]):\n print('locked',flush=True)\n sys.stdin.readline()\n"
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-B",
-                "-c",
-                code,
-                str(Path(delivery.__file__).parent),
-                str(self.executable),
-                json.dumps([str(root) for root in roots]),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            shell=False,
-        )
-        try:
-            self.assertEqual("locked\n", process.stdout.readline())
-            yield process
-        finally:
-            _output, errors = process.communicate(input="release\n", timeout=10)
-            if process.returncode not in (0, -9, 1):
-                self.fail(errors)
 
     def integration_fixture(self):
         _root, entry = self.repository("child")
@@ -381,81 +391,7 @@ class GitWorkspaceTest(unittest.TestCase):
         policy_path.write_text(json.dumps(self.policy()), encoding="utf-8")
         return delivery.Integration(self.workspace, selection, self.git, self.policy(), policy_path)
 
-    def test_common_guard_contends_across_linked_worktrees_and_releases_on_exit(self):
-        root, _ = self.repository("child")
-        feature = self.base / "linked"
-        self.command(root, "worktree", "add", "--quiet", "-b", "feature/linked", str(feature))
-        self.assertEqual(delivery.git_identity(self.git, root), delivery.git_identity(self.git, feature))
-        with (
-            self.held_guard([root]),
-            self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"),
-            delivery.git_guard(self.git, [feature]),
-        ):
-            self.fail("Shared repository was double-owned")
-        with delivery.git_guard(self.git, [feature]):
-            pass
-
-    def test_guard_partial_failure_releases_preceding_repository_and_disjoint_roots_overlap(self):
-        root, _ = self.repository("child")
-        other, _ = self.repository("other")
-        with self.held_guard([root]):
-            with delivery.git_guard(self.git, [other]):
-                pass
-            with (
-                self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"),
-                delivery.git_guard(self.git, [self.workspace, root]),
-            ):
-                self.fail("Busy child guard was ignored")
-            with self.held_guard([self.workspace]):
-                pass
-
-    def test_owner_exit_and_body_exception_release_the_shared_guard(self):
-        root, _ = self.repository("child")
-        with self.held_guard([root]) as process:
-            process.kill()
-            process.wait(timeout=10)
-            with delivery.git_guard(self.git, [root]):
-                pass
-        with self.assertRaisesRegex(RuntimeError, "synthetic failure"), delivery.git_guard(self.git, [root]):
-            raise RuntimeError("synthetic failure")
-        with self.held_guard([root]):
-            pass
-
-    def test_integration_and_delivery_refuse_busy_common_store_before_capture(self):
-        integration = self.integration_fixture()
-        child = self.workspace / "child"
-        heads = [
-            self.command(repository.root, "rev-parse", "HEAD") for repository in integration.repositories
-        ]
-        indexes = [
-            self.git.call(repository.root, "ls-files", "--stage", "-z").stdout
-            for repository in integration.repositories
-        ]
-        with self.held_guard([child]):
-            with patch.object(integration, "review_local") as review:
-                with self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"):
-                    integration.integrate()
-                review.assert_not_called()
-            route = self.route()
-            with patch.object(route, "review") as review:
-                with self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"):
-                    route.apply()
-                review.assert_not_called()
-        self.assertFalse(integration.control_path().exists())
-        self.assertFalse(self.route().control_path().exists())
-        self.assertEqual(
-            heads,
-            [self.command(repository.root, "rev-parse", "HEAD") for repository in integration.repositories],
-        )
-        self.assertEqual(
-            indexes,
-            [
-                self.git.call(repository.root, "ls-files", "--stage", "-z").stdout
-                for repository in integration.repositories
-            ],
-        )
-
-    def test_integration_parent_commit_holds_shared_guard_and_never_pushes(self):
+    def test_integration_advances_canonical_child_and_parent_without_pushing_or_locking(self):
         integration = self.integration_fixture()
         original_call = self.git.call
         observed = []
@@ -463,18 +399,14 @@ class GitWorkspaceTest(unittest.TestCase):
             repository.label: self.git.remote_head(repository) for repository in integration.repositories
         }
 
-        def guarded_call(root, *arguments, **keywords):
+        def local_call(root, *arguments, **keywords):
             if arguments[0] in {"commit", "merge", "update-index"}:
-                with (
-                    self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"),
-                    delivery.git_guard(self.git, [self.workspace / "child"]),
-                ):
-                    self.fail("Integration released its lock before parent verification")
+                self.assertTrue(integration.control_path().is_file())
                 observed.append(arguments[0])
             self.assertNotEqual("push", arguments[0])
             return original_call(root, *arguments, **keywords)
 
-        with patch.object(self.git, "call", side_effect=guarded_call):
+        with patch.object(self.git, "call", side_effect=local_call):
             result = integration.integrate()
         self.assertEqual("locally-integrated", result["status"])
         self.assertFalse(result["pushed"])
@@ -492,6 +424,11 @@ class GitWorkspaceTest(unittest.TestCase):
             {repository.label: self.git.remote_head(repository) for repository in integration.repositories},
         )
         self.assertFalse(integration.control_path().exists())
+        self.assertFalse(integration.control_path().with_suffix(".owners.json").exists())
+        for repository in integration.repositories:
+            common = delivery.git_identity(self.git, repository.root)
+            self.assertFalse((common / "git-workspace-delivery.lock").exists())
+            self.assertFalse((common / "git-workspace-legacy-owner.json").exists())
 
     def test_integration_refuses_stale_or_unapproved_feature_before_any_canonical_mutation(self):
         integration = self.integration_fixture()
@@ -503,6 +440,14 @@ class GitWorkspaceTest(unittest.TestCase):
             )
         child = integration.repositories[0]
         original = self.command(child.root, "rev-parse", "HEAD")
+        unselected = child.root / "unselected.txt"
+        unselected.write_text("canonical edit\n", encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "Canonical target has unrelated"):
+            integration.integrate()
+        self.assertEqual("canonical edit\n", unselected.read_text(encoding="utf-8"))
+        self.assertEqual(original, self.command(child.root, "rev-parse", "HEAD"))
+        self.assertFalse(integration.control_path().exists())
+        unselected.unlink()
         source = integration.source_repositories[child.label]
         (source.root / "extra.txt").write_text("unapproved\n", encoding="utf-8")
         self.command(source.root, "add", "--", "extra.txt")
@@ -512,8 +457,14 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(original, self.command(child.root, "rev-parse", "HEAD"))
         self.assertFalse(integration.control_path().exists())
 
-    def test_real_integration_process_excludes_competitors_through_final_parent_verification(self):
+    def test_session_publish_overlaps_integration_without_writing_canonical_checkouts(self):
         integration = self.integration_fixture()
+        entry = self.selection["repositories"][0]
+        source, branch, baseline = self.publish_source(entry, "publish-during-integration")
+        intended = self.publish_commit(source, "Independent publication")
+        publisher = self.publisher(
+            self.publish_selection(entry, source, branch, baseline), self.publish_policy()
+        )
         selected = self.base / "process-integration.json"
         selected.write_text(json.dumps(integration.selection), encoding="utf-8")
         code = "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import git_workspace as owner\nselected=Path(sys.argv[4]);policy=Path(sys.argv[5]);route=owner.Integration(Path(sys.argv[3]),json.loads(selected.read_text()),owner.Git(Path(sys.argv[2])),json.loads(policy.read_text()),policy)\noriginal=route.verify_local\ndef held(control):\n print('verification-held',flush=True)\n sys.stdin.readline()\n original(control)\nroute.verify_local=held\nprint(json.dumps(route.integrate()),flush=True)\n"
@@ -546,17 +497,10 @@ class GitWorkspaceTest(unittest.TestCase):
                 repository.label: self.command(repository.root, "rev-parse", "HEAD")
                 for repository in integration.repositories
             }
-            with self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"):
-                integration.integrate()
-            with self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"):
+            with self.assertRaisesRegex(delivery.DeliveryError, "unfinished integration in this checkout"):
                 self.route().apply()
-            child_entry = copy.deepcopy(self.selection["repositories"][0])
-            child_entry["root"] = "."
-            standalone = delivery.Workspace(
-                self.workspace / "child", {"repositories": [child_entry]}, self.git
-            )
-            with self.assertRaisesRegex(delivery.DeliveryError, "holds the lock"):
-                standalone.apply()
+            self.assertEqual("session-published", publisher.publish()["status"])
+            self.assertEqual(intended, publisher.remote_head(publisher.repository))
             self.assertEqual(before, integration.control_path().read_bytes())
             self.assertEqual(
                 heads,
@@ -566,7 +510,7 @@ class GitWorkspaceTest(unittest.TestCase):
                 },
             )
         finally:
-            output, errors = process.communicate(input="release\n")
+            output, errors = process.communicate(input="release\n", timeout=30)
         self.assertEqual(0, process.returncode, errors)
         self.assertEqual("locally-integrated", json.loads(output)["status"])
 
@@ -616,8 +560,8 @@ class GitWorkspaceTest(unittest.TestCase):
             integration.integrate()
         self.assertEqual("locally-integrated", integration.integrate(continue_operation=True)["status"])
 
-    def test_pending_linked_operation_refuses_other_worktree_without_adoption(self):
-        root, _ = self.repository("child")
+    def test_delivery_does_not_claim_a_pending_linked_worktree_operation(self):
+        root, entry = self.repository("child")
         feature = self.base / "pending-feature"
         self.command(root, "worktree", "add", "--quiet", "-b", "feature/pending", str(feature))
         control = Path(
@@ -626,37 +570,14 @@ class GitWorkspaceTest(unittest.TestCase):
             )
         )
         control.write_text('{"original":true}\n', encoding="utf-8")
-        with (
-            self.assertRaisesRegex(delivery.DeliveryError, "original Git operation is pending"),
-            delivery.git_guard(self.git, [root]),
-        ):
-            self.fail("Original control was ignored")
-        self.assertEqual('{"original":true}\n', control.read_text(encoding="utf-8"))
-
-    def test_policy_busy_refusal_precedes_all_current_capture(self):
-        root, _ = self.repository("child")
-        policy = self.base / "busy-policy.json"
-        policy.write_text(json.dumps(self.policy()), encoding="utf-8")
-        with self.held_guard([root]), patch.object(delivery.Workspace, "from_policy") as capture:
-            with patch("sys.stderr"):
-                self.assertEqual(
-                    2,
-                    delivery.main(
-                        [
-                            "apply",
-                            "--workspace",
-                            str(self.workspace),
-                            "--policy",
-                            str(policy),
-                            "--git",
-                            str(self.executable),
-                            "--message",
-                            "No capture",
-                            "--confirm-all-current",
-                        ]
-                    ),
-                )
-            capture.assert_not_called()
+        entry["paths"] = [{"path": "source.txt", "stage": "worktree"}]
+        (root / "source.txt").write_text("canonical change\n", encoding="utf-8", newline="\n")
+        self.assertEqual("delivered", self.route().apply()["status"])
+        self.assertEqual({"original": True}, delivery.read_document(control))
+        self.assertEqual(entry["head"], self.command(feature, "rev-parse", "HEAD"))
+        common = delivery.git_identity(self.git, root)
+        self.assertFalse((common / "git-workspace-delivery.lock").exists())
+        self.assertFalse((common / "git-workspace-legacy-owner.json").exists())
 
     def test_policy_captures_current_paths_and_explicit_whole_staging_without_a_selection_file(self):
         root, entry = self.repository("child")

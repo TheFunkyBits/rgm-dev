@@ -46,9 +46,10 @@ keep their exclusions. Follow local Git configuration/file exceptions and inspec
 
 ## Editing Worktrees
 
-Ordinary AI source, documentation and configuration edits require an owned registered linked
-worktree and a unique feature branch per edited repository. Canonical checkouts are read-only
-except for an explicitly authorized serialized integration/delivery owner. Read-only research
+One agent owns each session and its registered linked worktrees. Ordinary AI source,
+documentation and configuration edits require those worktrees and a unique feature branch per
+edited repository. Canonical writes require explicit approval for the selected scope and one
+approved writer per affected checkout. Read-only research
 needs no worktree; editing-only work needs no SDK or runtime bootstrap. Consumer-owned session
 routes select related repository sets and own their mutable included-build/output resources.
 When the caller has granted standing create-only session setup approval, automatically create
@@ -87,6 +88,8 @@ preflight, child-before-parent ordering, and original captured scope. Do not add
 separate dry-run, or post-success-inspection gates to the routine route. Dry-run/inspect are read-only
 and never fetch; uncertain pushes stop for inspection and explicit continuation, not regenerated
 scope, force/reset, blind replay, or history rewriting. Private controls retain their owning lifecycle.
+Do not introduce a shared or per-session Git lock. Keep Git's native protections and use exact
+operation records for recovery, not to reserve unrelated worktrees.
 
 Repository/Git/registration/CI changes, publication, signing, upload, device mutation, promotion, and
 destructive/external cleanup need their applicable distinct approvals; verification grants none.

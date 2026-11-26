@@ -114,9 +114,9 @@ success or future remote acceptance.
 Reviewed apply needs explicit commit/push authorization and `--confirm`; policy apply uses
 `--confirm-all-current`. Pushes select the original commit
 with a non-force branch refspec and `--no-follow-tags`. Stop on rejection, changed scope or lost
-acknowledgement; retain successful partial work and local commits. Original selection and minimal
-commit/push intent and captured source/index state live privately in the workspace Git directory as `git-workspace-delivery.json`,
-with a process lock alongside it. Do not delete or alter this control to force a restart. Inspect
+acknowledgement; retain successful partial work and local commits. The original selection,
+commit/push intent, and captured source/index state live in `git-workspace-delivery.json`
+in the workspace's Git administration directory. Do not delete or alter this control to force a restart. Inspect
 first, resolve the reported condition, then explicitly continue with the unchanged selection.
 Policy recovery uses `inspect --policy <original-policy>` and, after inspection, `apply --continue
 --confirm-all-current --policy <original-policy>`, with no replacement message. Original selection and
@@ -126,16 +126,13 @@ Completion removes this operation's
 control, not independent records, tags or history. JSON outcomes go to stdout; sanitized failures
 go to stderr. Hooks and push-triggered source CI retain their owning behavior and approvals.
 
-### Shared Git Guard And Local Integration
+### Local Integration
 
-Mutating delivery and local integration acquire the same fail-fast OS lock in every selected
-repository's canonical Git common directory, including the selected parent. Linked worktrees
-therefore contend on the same identity; standalone child delivery also contends with coupled
-integration involving that child. The complete deduplicated lock set is acquired in deterministic
-order before state capture and retained through child updates, parent commit and verification.
-Partial acquisition, exceptions and process exit release ownership, not unresolved recovery state.
-Do not delete lock files, wait around another owner or infer ownership from file presence.
-Read-only review/preview/inspection does not acquire locks and is not a reservation.
+Each session owns its linked worktrees. Local integration and canonical delivery require
+explicit approval for the selected top-level changes, with only one approved writer to each
+affected checkout at a time. This is a caller responsibility, not a reservation made by the
+CLI. There are no custom common-store or session Git locks; Git's native index and ref
+protections still apply. Read-only review, preview, and inspection are not reservations.
 
 Explicit local integration uses the same reviewed selection fields and caller-owned policy, with
 an additional `source` per repository: `{ "path": "<absolute-feature-worktree>", "branch": "<feature>",
@@ -158,14 +155,14 @@ pins select the observed integrated child commits. A divergent/stale selection r
 and verify in owned feature worktrees rather than implicitly rebase, stash, reset or force.
 Local integration never fetches, pushes, tags or publishes. Original intent/captured state is
 retained as `git-workspace-integration.json` in the selected workspace's Git administration;
-inspect an interruption and explicitly continue only that original selection, never replay a
-fresh selection over it. Pending controls in other registered worktrees refuse shared mutation.
+inspect an interruption and explicitly continue only that original selection. Finish or
+reconcile unfinished work before starting another mutation of the same checkout. Do not replay
+a fresh selection over an earlier intent. Unrelated worktree intents do not block operations.
 
-All supported automation must use these maintained routes rather than ad-hoc canonical Git command
-sequences. The locks are advisory: direct manual Git and uncooperative external tools are not
-prevented. Adopt only after affected older owners have finished or reconciled their original
-controls; do not activate competing old/new protocols or take over their state. Authority changes
-retain reviewed integration/delivery approval. Independent editing and build ownership are unchanged.
+When adopting this engine, finish or reconcile older operations that would overlap its approved
+writes. Leave old lock files and ownership sidecars untouched. They are no longer read by this
+engine, but the original operation records still belong to their owners. Use the reviewed
+integration/delivery route for authority changes.
 
 ### Direct Session Publish
 
@@ -191,12 +188,9 @@ tracking refs, pushes tags/submodules, or rewrites history. Do not select protec
 Remote branch rules still apply. The last remote observation is not a reservation: concurrent
 divergent pushes to the same branch cannot both succeed.
 
-Session intent and the process lock live in the source worktree's Git administration. A short,
-fail-fast common-store admission checks overlapping legacy ownership and installs the session intent
-before releasing the common lock. Different session worktrees may proceed simultaneously even in
-one store. Legacy operations still lock all their selected stores, publish durable ownership of
-their pending controls across those stores, and refuse outstanding session claims they overlap.
-Complete or reconcile older owners before activating the new protocol.
+The session publish intent lives only in the source worktree's Git administration and is
+created without replacing an earlier intent. It records recovery state, not a reservation.
+Different session worktrees can publish concurrently even when they share one Git common store.
 
 On an interrupted attempt, use `--inspect-session` instead of `--confirm` on the same selection.
 `observed` reports the exact intended tip, `unchanged` the original baseline, and `drifted` a different

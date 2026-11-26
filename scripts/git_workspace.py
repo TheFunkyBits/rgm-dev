@@ -11,16 +11,15 @@ import stat
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\Z")
-LEGACY_CONTROLS = ("git-workspace-delivery.json", "git-workspace-integration.json")
+DELIVERY_CONTROL = "git-workspace-delivery.json"
+INTEGRATION_CONTROL = "git-workspace-integration.json"
 SESSION_CONTROL = "git-workspace-session-publish.json"
-LEGACY_POINTER = "git-workspace-legacy-owner.json"
 
 
 class DeliveryError(RuntimeError):
@@ -91,11 +90,13 @@ def canonical(path: Path, *, directory=False, exclusive=False):
 
 
 def read_document(path):
-    return json.loads(canonical(path, exclusive=True).read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    return json.loads(
+        canonical(path, exclusive=True).read_text(encoding="utf-8"), object_pairs_hook=unique_object
+    )
 
 
-def replace_document(path, document):
-    if os.path.lexists(path):
+def write_control(path, document, *, create=False):
+    if not create and os.path.lexists(path):
         canonical(path, exclusive=True)
     descriptor, name = tempfile.mkstemp(prefix=".git-delivery-", dir=path.parent)
     temporary = Path(name)
@@ -105,9 +106,21 @@ def replace_document(path, document):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if create:
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                raise DeliveryError("An original Git operation exists; inspect before continuing") from None
+        else:
+            os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+    if os.name != "nt":
+        descriptor = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
 
 def portable(value, *, root=False):
@@ -210,7 +223,9 @@ class Git:
 
     def remote_head(self, repository, *, endpoint="origin", config=()):
         reference = f"refs/heads/{repository.branch}"
-        output = self.text(repository.root, "ls-remote", "--exit-code", "--refs", endpoint, reference, config=config)
+        output = self.text(
+            repository.root, "ls-remote", "--exit-code", "--refs", endpoint, reference, config=config
+        )
         fields = output.split("\t")
         require(
             len(fields) == 2 and fields[1] == reference and REVISION.fullmatch(fields[0]),
@@ -236,8 +251,10 @@ class Git:
             repository.root, "config", "--get", "--bool", "remote.origin.mirror", allowed=(0, 1)
         )
         require(
-            mirror.returncode == 1 and not mirror.stdout
-            or mirror.returncode == 0 and mirror.stdout == b"false\n",
+            mirror.returncode == 1
+            and not mirror.stdout
+            or mirror.returncode == 0
+            and mirror.stdout == b"false\n",
             "Mirror Git destinations are prohibited",
         )
 
@@ -253,36 +270,6 @@ class Repository:
     paths: dict[str, str]
     message: str
     gitlinks: dict[str, str] = field(default_factory=dict)
-
-
-@contextmanager
-def operation_lock(path):
-    if os.path.lexists(path):
-        canonical(path, exclusive=True)
-    with path.open("a+b") as stream:
-        if stream.tell() == 0:
-            stream.write(b"\0")
-            stream.flush()
-        stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise DeliveryError("Another Git integration/delivery operation holds the lock") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def git_identity(git, root):
@@ -319,94 +306,14 @@ def require_policy(document):
     )
 
 
-def policy_roots(root, document):
+def require_policy_roots(root, document):
     require_policy(document)
-    result = [root]
     for specification in document["repositories"]:
         require(type(specification) is dict and "root" in specification, "Malformed policy repository")
         relative = portable(specification["root"], root=True)
         selected = root if relative == "." else root / relative
         require(selected.resolve(strict=True).is_relative_to(root), "Policy repository escapes workspace")
-        result.append(canonical(selected, directory=True))
-    return result
-
-
-@contextmanager
-def common_guard(git, roots):
-    identities = {root: git_identity(git, root) for root in roots}
-    common_stores = sorted(set(identities.values()), key=lambda path: os.path.normcase(str(path)))
-    with ExitStack() as stack:
-        for common in common_stores:
-            try:
-                stack.enter_context(operation_lock(common / "git-workspace-delivery.lock"))
-            except DeliveryError as error:
-                raise DeliveryError(f"Git repository {common}: {error}") from error
-        require(
-            all(git_identity(git, root) == common for root, common in identities.items()),
-            "Git registration/common-store identity changed before capture",
-        )
-        yield common_stores
-
-
-def git_administrations(common):
-    yield common
-    linked = common / "worktrees"
-    if os.path.lexists(linked):
-        yield from (canonical(path, directory=True) for path in canonical(linked, directory=True).iterdir())
-
-
-def require_no_legacy_owner(common, allowed_control=None):
-    for administration in git_administrations(common):
-        for name in LEGACY_CONTROLS:
-            control = administration / name
-            require(
-                control == allowed_control or not os.path.lexists(control),
-                "An original Git operation is pending; inspect its owner before continuing",
-            )
-    pointer = common / LEGACY_POINTER
-    if not os.path.lexists(pointer):
-        return
-    target = read_document(pointer)
-    require(isinstance(target, str), "Legacy ownership pointer is malformed")
-    control = Path(target)
-    require(control.is_absolute() and control.name in LEGACY_CONTROLS, "Legacy ownership pointer is invalid")
-    if control != allowed_control and os.path.lexists(control):
-        stores = read_document(control.with_suffix(".owners.json"))
-        require(type(stores) is list, "Legacy ownership scope is malformed")
-        require(
-            common.as_posix() not in stores,
-            "An original Git operation covers this repository; inspect its owner before continuing",
-        )
-
-
-@contextmanager
-def git_guard(git, roots, allowed_control=None):
-    with common_guard(git, roots) as stores:
-        for common in stores:
-            require_no_legacy_owner(common, allowed_control)
-            require(
-                not any(os.path.lexists(path / SESSION_CONTROL) for path in git_administrations(common)),
-                "A session publish covers this repository; inspect its owner before continuing",
-            )
-        if allowed_control is None:
-            yield
-            return
-        scope_path = allowed_control.with_suffix(".owners.json")
-        scope = [common.as_posix() for common in stores]
-        if os.path.lexists(allowed_control) and os.path.lexists(scope_path):
-            require(read_document(scope_path) == scope, "Original Git ownership scope differs")
-        replace_document(scope_path, scope)
-        pointers = [common / LEGACY_POINTER for common in stores]
-        try:
-            for pointer in pointers:
-                replace_document(pointer, allowed_control.as_posix())
-            yield
-        finally:
-            if not os.path.lexists(allowed_control):
-                for pointer in pointers:
-                    if os.path.lexists(pointer) and read_document(pointer) == allowed_control.as_posix():
-                        pointer.unlink()
-                scope_path.unlink(missing_ok=True)
+        canonical(selected, directory=True)
 
 
 class Workspace:
@@ -805,9 +712,7 @@ class Workspace:
             "Workspace control requires its explicit Git root",
         )
         path = Path(
-            self.git.text(
-                self.root, "rev-parse", "--path-format=absolute", "--git-path", "git-workspace-delivery.json"
-            )
+            self.git.text(self.root, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL)
         )
         require(path.is_absolute(), "Operation control path must be absolute")
         canonical(path.parent, directory=True)
@@ -881,33 +786,7 @@ class Workspace:
         return control
 
     def save_control(self, control, *, create=False):
-        path = self.control_path()
-        source = (json.dumps(control, sort_keys=True) + "\n").encode("utf-8")
-        if create:
-            descriptor = os.open(
-                path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600
-            )
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(source)
-                stream.flush()
-                os.fsync(stream.fileno())
-        else:
-            descriptor, name = tempfile.mkstemp(prefix=".git-delivery-", dir=path.parent)
-            temporary = Path(name)
-            try:
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(source)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        if os.name != "nt":
-            descriptor = os.open(path.parent, os.O_RDONLY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+        write_control(self.control_path(), control, create=create)
 
     def sources(self, repository):
         result = {}
@@ -1135,7 +1014,7 @@ class Workspace:
         recorded["phase"] = "pushed"
         self.save_control(control)
 
-    def apply(self, *, dry_run=False, continue_operation=False, lock_held=False):
+    def apply(self, *, dry_run=False, continue_operation=False):
         if dry_run:
             require(not continue_operation, "Dry-run must review a fresh selection")
             require(self.read_control() is None, "Original operation exists; inspect before continuation")
@@ -1143,134 +1022,126 @@ class Workspace:
             result["status"] = "dry-run"
             return result
         control_file = self.control_path()
-        roots = [self.root, *(repository.root for repository in self.repositories)]
-        with nullcontext() if lock_held else git_guard(self.git, roots, control_file):
-            control = self.read_control()
-            require(
-                (control is not None) == continue_operation,
-                "Use inspect and explicit continuation for an existing operation",
-            )
-            if self.policy is not None:
-                self.require_policy_inputs()
-            if control:
-                for repository in self.repositories:
-                    recorded = control["repositories"][repository.label]
-                    if recorded["phase"] == "commit-attempted":
-                        commit = self.observed_commit(repository, recorded)
-                        if commit:
-                            self.require_commit_state(repository, commit, control)
-                            recorded.update({"phase": "committed", "commit": commit})
-            reviewed = self.review(control["repositories"] if control else None)
-            baselines = (
-                {
-                    repository.label: self.captured_state(repository, control)
-                    for repository in self.repositories
-                }
-                if control
-                else self.captured_baselines
-                or {repository.label: self.snapshot(repository) for repository in self.repositories}
-            )
-            if control:
-                for repository in self.repositories:
-                    commit = control["repositories"][repository.label]["commit"]
-                    if commit is not None:
-                        baselines[repository.label]["head"] = commit
-            for repository in self.repositories:
-                require(
-                    self.snapshot(repository) == baselines[repository.label],
-                    "Captured source/index changed before delivery",
-                )
-            if (
-                control is None
-                and self.policy is not None
-                and all(
-                    not self.status(repository) and not repository.outgoing
-                    for repository in self.repositories
-                )
-            ):
-                return {
-                    "status": "nothing-to-do",
-                    "repositories": [
-                        {
-                            "label": repository.label,
-                            "status": "skipped",
-                            "commit": repository.head,
-                            "remaining": [],
-                        }
-                        for repository in self.repositories
-                    ],
-                }
-            if control is None:
-                control = {
-                    "selection": self.selection,
-                    "baselines": {label: encode_baseline(baseline) for label, baseline in baselines.items()},
-                    "repositories": {
-                        value["label"]: {
-                            "phase": "selected",
-                            "remoteBefore": value["remoteHead"],
-                            "commit": None,
-                        }
-                        for value in reviewed["repositories"]
-                    },
-                }
-                if self.policy is not None and self.policy_path is not None:
-                    control["policy"] = {"path": str(self.policy_path), "document": self.policy}
-                self.save_control(control, create=True)
-            else:
-                self.save_control(control)
-            for repository in self.repositories:
-                if repository.gitlinks:
-                    baseline = baselines[repository.label]
-                    require(
-                        self.snapshot(repository) == baseline,
-                        "Parent source/index changed while children were delivered",
-                    )
-                self.deliver(repository, control, baselines[repository.label])
+        for root in {self.root, *(repository.root for repository in self.repositories)}:
+            git_identity(self.git, root)
+        require(
+            not os.path.lexists(control_file.with_name(INTEGRATION_CONTROL)),
+            "Reconcile the unfinished integration in this checkout before delivery",
+        )
+        control = self.read_control()
+        require(
+            (control is not None) == continue_operation,
+            "Use inspect and explicit continuation for an existing operation",
+        )
+        if self.policy is not None:
+            self.require_policy_inputs()
+        if control:
             for repository in self.repositories:
                 recorded = control["repositories"][repository.label]
-                require(
-                    self.git.remote_head(repository) == recorded["commit"]
-                    and self.git.text(repository.root, "rev-parse", "HEAD") == recorded["commit"],
-                    "Delivered ref drifted before completion",
-                )
-                if repository.gitlinks:
-                    entries = self.git.call(
-                        repository.root,
-                        "ls-tree",
-                        "-rz",
-                        "--full-tree",
-                        "HEAD",
-                        "--",
-                        *repository.gitlinks,
-                    ).stdout.decode("utf-8")
-                    observed = {}
-                    for entry in entries.split("\0"):
-                        if entry:
-                            metadata, path = entry.split("\t", 1)
-                            mode, kind, target = metadata.split(" ")
-                            require(
-                                mode == "160000" and kind == "commit", "Parent selection is not a gitlink"
-                            )
-                            observed[path] = target
-                    expected = {
-                        path: control["repositories"][label]["commit"]
-                        for path, label in repository.gitlinks.items()
-                    }
-                    require(observed == expected, "Parent gitlink does not select the delivered child commit")
-            result = {
-                "status": "delivered",
+                if recorded["phase"] == "commit-attempted":
+                    commit = self.observed_commit(repository, recorded)
+                    if commit:
+                        self.require_commit_state(repository, commit, control)
+                        recorded.update({"phase": "committed", "commit": commit})
+        reviewed = self.review(control["repositories"] if control else None)
+        baselines = (
+            {repository.label: self.captured_state(repository, control) for repository in self.repositories}
+            if control
+            else self.captured_baselines
+            or {repository.label: self.snapshot(repository) for repository in self.repositories}
+        )
+        if control:
+            for repository in self.repositories:
+                commit = control["repositories"][repository.label]["commit"]
+                if commit is not None:
+                    baselines[repository.label]["head"] = commit
+        for repository in self.repositories:
+            require(
+                self.snapshot(repository) == baselines[repository.label],
+                "Captured source/index changed before delivery",
+            )
+        if (
+            control is None
+            and self.policy is not None
+            and all(
+                not self.status(repository) and not repository.outgoing for repository in self.repositories
+            )
+        ):
+            return {
+                "status": "nothing-to-do",
                 "repositories": [
                     {
                         "label": repository.label,
-                        "status": control["repositories"][repository.label]["phase"],
-                        "commit": control["repositories"][repository.label]["commit"],
-                        "remaining": sorted(change.path for change in self.status(repository)),
+                        "status": "skipped",
+                        "commit": repository.head,
+                        "remaining": [],
                     }
                     for repository in self.repositories
                 ],
             }
-            control_file.unlink()
-            return result
+        if control is None:
+            control = {
+                "selection": self.selection,
+                "baselines": {label: encode_baseline(baseline) for label, baseline in baselines.items()},
+                "repositories": {
+                    value["label"]: {
+                        "phase": "selected",
+                        "remoteBefore": value["remoteHead"],
+                        "commit": None,
+                    }
+                    for value in reviewed["repositories"]
+                },
+            }
+            if self.policy is not None and self.policy_path is not None:
+                control["policy"] = {"path": str(self.policy_path), "document": self.policy}
+            self.save_control(control, create=True)
+        else:
+            self.save_control(control)
+        for repository in self.repositories:
+            if repository.gitlinks:
+                baseline = baselines[repository.label]
+                require(
+                    self.snapshot(repository) == baseline,
+                    "Parent source/index changed while children were delivered",
+                )
+            self.deliver(repository, control, baselines[repository.label])
+        for repository in self.repositories:
+            recorded = control["repositories"][repository.label]
+            require(
+                self.git.remote_head(repository) == recorded["commit"]
+                and self.git.text(repository.root, "rev-parse", "HEAD") == recorded["commit"],
+                "Delivered ref drifted before completion",
+            )
+            if repository.gitlinks:
+                entries = self.git.call(
+                    repository.root, "ls-tree", "-rz", "--full-tree", "HEAD", "--", *repository.gitlinks
+                ).stdout.decode("utf-8")
+                observed = {}
+                for entry in entries.split("\0"):
+                    if entry:
+                        metadata, path = entry.split("\t", 1)
+                        mode, kind, target = metadata.split(" ")
+                        require(mode == "160000" and kind == "commit", "Parent selection is not a gitlink")
+                        observed[path] = target
+                expected = {
+                    path: control["repositories"][label]["commit"]
+                    for path, label in repository.gitlinks.items()
+                }
+                require(observed == expected, "Parent gitlink does not select the delivered child commit")
+        result = {
+            "status": "delivered",
+            "repositories": [
+                {
+                    "label": repository.label,
+                    "status": control["repositories"][repository.label]["phase"],
+                    "commit": control["repositories"][repository.label]["commit"],
+                    "remaining": sorted(change.path for change in self.status(repository)),
+                }
+                for repository in self.repositories
+            ],
+        }
+        control_file.unlink()
+        return result
 
 
 def policy_command(arguments, git):
@@ -1280,9 +1151,7 @@ def policy_command(arguments, git):
     )
     policy_path = canonical(arguments.policy, exclusive=True)
     document = json.loads(policy_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    control_file = Path(
-        git.text(root, "rev-parse", "--path-format=absolute", "--git-path", "git-workspace-delivery.json")
-    )
+    control_file = Path(git.text(root, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL))
     canonical(control_file.parent, directory=True)
 
     def selected_route():
@@ -1307,9 +1176,8 @@ def policy_command(arguments, git):
         require(not arguments.continue_operation, "Preview never continues a mutation")
         route = selected_route()
         return route.review() if arguments.operation == "review" else route.apply(dry_run=True)
-    with git_guard(git, policy_roots(root, document), control_file):
-        route = selected_route()
-        return route.apply(continue_operation=arguments.continue_operation, lock_held=True)
+    require_policy_roots(root, document)
+    return selected_route().apply(continue_operation=arguments.continue_operation)
 
 
 class SessionPublish:
@@ -1326,8 +1194,10 @@ class SessionPublish:
         for entry in self.policy["repositories"]:
             required = {"label", "root", "remote", "branch"}
             require(
-                type(entry) is dict and required <= set(entry) <= required | {"gitlinks", "allowedPaths"}
-                and isinstance(entry["label"], str) and LABEL.fullmatch(entry["label"])
+                type(entry) is dict
+                and required <= set(entry) <= required | {"gitlinks", "allowedPaths"}
+                and isinstance(entry["label"], str)
+                and LABEL.fullmatch(entry["label"])
                 and entry["label"] not in self.specifications,
                 "Malformed registered publish destination",
             )
@@ -1341,26 +1211,47 @@ class SessionPublish:
         specification = self.specifications[label]
         require(
             type(selection) is dict
-            and set(selection) == {"label", "source", "branch", "head", "remote", "destination", "remoteBefore", "outgoing", "pins"}
+            and set(selection)
+            == {
+                "label",
+                "source",
+                "branch",
+                "head",
+                "remote",
+                "destination",
+                "remoteBefore",
+                "outgoing",
+                "pins",
+            }
             and selection["label"] == label
-            and isinstance(selection["source"], str) and Path(selection["source"]) == source
+            and isinstance(selection["source"], str)
+            and Path(selection["source"]) == source
             and selection["remote"] == specification["remote"]
             and selection["destination"] == specification["branch"],
             "Reviewed source or destination differs from the selected repository",
         )
         require(
-            isinstance(selection["branch"], str) and selection["branch"]
+            isinstance(selection["branch"], str)
+            and selection["branch"]
             and selection["branch"] != specification["branch"]
-            and all(isinstance(selection[key], str) and REVISION.fullmatch(selection[key]) for key in ("head", "remoteBefore"))
-            and type(selection["outgoing"]) is list and selection["outgoing"]
-            and all(isinstance(commit, str) and REVISION.fullmatch(commit) for commit in selection["outgoing"])
+            and all(
+                isinstance(selection[key], str) and REVISION.fullmatch(selection[key])
+                for key in ("head", "remoteBefore")
+            )
+            and type(selection["outgoing"]) is list
+            and selection["outgoing"]
+            and all(
+                isinstance(commit, str) and REVISION.fullmatch(commit) for commit in selection["outgoing"]
+            )
             and selection["outgoing"][-1] == selection["head"],
             "Publish needs a feature branch, exact baseline and reviewed outgoing commits",
         )
         self.branch = selection["branch"]
         self.before = selection["remoteBefore"]
         self.target = self.policy_root(specification)
-        self.repository = self.destination(specification, canonical(source, directory=True), selection["head"])
+        self.repository = self.destination(
+            specification, canonical(source, directory=True), selection["head"]
+        )
         self.common = git_identity(git, self.target)
         self.administration = self.source_identity()
         self.control = self.administration / SESSION_CONTROL
@@ -1375,7 +1266,9 @@ class SessionPublish:
         require(type(self.gitlinks) is dict and type(self.pins) is dict, "Malformed parent pin selection")
         for path, child_label in self.gitlinks.items():
             require(
-                isinstance(child_label, str) and child_label in self.specifications and child_label != label
+                isinstance(child_label, str)
+                and child_label in self.specifications
+                and child_label != label
                 and self.specifications[child_label]["root"] == portable(path),
                 "Parent gitlink differs from the registered child",
             )
@@ -1400,7 +1293,9 @@ class SessionPublish:
         branch = specification["branch"]
         require(isinstance(branch, str) and branch, "Registered destination branch is invalid")
         self.git.call(root, "check-ref-format", f"refs/heads/{branch}")
-        return Repository(specification["label"], root, safe_remote(specification["remote"]), branch, head, [], {}, "")
+        return Repository(
+            specification["label"], root, safe_remote(specification["remote"]), branch, head, [], {}, ""
+        )
 
     def source_identity(self):
         root = self.repository.root
@@ -1408,7 +1303,9 @@ class SessionPublish:
             root != self.target and git_identity(self.git, root) == self.common,
             "Source is not a linked worktree of the registered repository",
         )
-        administration = canonical(Path(self.git.text(root, "rev-parse", "--absolute-git-dir")), directory=True)
+        administration = canonical(
+            Path(self.git.text(root, "rev-parse", "--absolute-git-dir")), directory=True
+        )
         require(administration.parent == self.common / "worktrees", "Source needs its own Git administration")
         return administration
 
@@ -1447,18 +1344,28 @@ class SessionPublish:
             f"remote.{self.endpoint}.pushurl={repository.remote}",
         )
         require(
-            self.git.text(repository.root, "ls-remote", "--get-url", self.endpoint, config=config) == repository.remote,
+            self.git.text(repository.root, "ls-remote", "--get-url", self.endpoint, config=config)
+            == repository.remote,
             "Session publish endpoint was redirected",
         )
         return config
 
     def remote_head(self, repository):
-        return self.git.remote_head(repository, endpoint=self.endpoint, config=self.endpoint_config(repository))
+        return self.git.remote_head(
+            repository, endpoint=self.endpoint, config=self.endpoint_config(repository)
+        )
 
     def paths(self, command, *arguments):
         result = self.git.call(
-            self.repository.root, command, "--no-ext-diff", "--no-textconv", "--no-renames",
-            "--ignore-submodules=none", "--name-only", "-z", *arguments,
+            self.repository.root,
+            command,
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "--name-only",
+            "-z",
+            *arguments,
         ).stdout.decode("utf-8")
         require(not result or result.endswith("\0"), "Committed path selection is ambiguous")
         return {portable(path) for path in result.split("\0")[:-1]}
@@ -1470,7 +1377,10 @@ class SessionPublish:
             observed = self.git.text(self.repository.root, "ls-tree", "-z", commit, "--", path)
             if path in self.gitlinks:
                 require(path in self.pins, "An unapproved registered pin changed")
-                require(observed == f"160000 commit {self.pins[path]}\t{path}\0", "Committed pin differs from approval")
+                require(
+                    observed == f"160000 commit {self.pins[path]}\t{path}\0",
+                    "Committed pin differs from approval",
+                )
             else:
                 require(
                     not observed or observed.startswith(("100644 blob ", "100755 blob ")),
@@ -1489,7 +1399,10 @@ class SessionPublish:
                     not {path.casefold() for path in paths} & self.protected,
                     "Outgoing commits change protected source authority",
                 )
-                require(self.allowed is None or paths <= self.allowed, "Outgoing parent/source path is not eligible")
+                require(
+                    self.allowed is None or paths <= self.allowed,
+                    "Outgoing parent/source path is not eligible",
+                )
                 self.verify_parent_paths(commit, paths)
             changed = self.paths("diff", self.before, head, "--") & self.gitlinks.keys()
             require(changed == self.pins.keys(), "Approved pins must match exactly the changed gitlinks")
@@ -1520,7 +1433,13 @@ class SessionPublish:
     def inspect(self):
         require(self.original(), "No original session publish exists")
         remote = self.remote_head(self.repository)
-        state = "observed" if remote == self.repository.head else "unchanged" if remote == self.before else "drifted"
+        state = (
+            "observed"
+            if remote == self.repository.head
+            else "unchanged"
+            if remote == self.before
+            else "drifted"
+        )
         return self.result(state, remote)
 
     def preview(self):
@@ -1531,51 +1450,65 @@ class SessionPublish:
         return self.result("publish-reviewed", self.before)
 
     def publish(self, *, continuing=False, close_drift=None):
-        with operation_lock(self.control.with_suffix(".lock")):
-            original = self.original()
-            require(original == (continuing or close_drift is not None), "Inspect the original intent or start a new publish")
-            if close_drift is not None:
-                require(self.source_identity() == self.administration, "Original source worktree changed")
-                remote = self.remote_head(self.repository)
-                require(
-                    remote == close_drift and remote not in (self.before, self.repository.head),
-                    "Only the exact observed drift can close this intent",
-                )
-                self.control.unlink()
-                return self.result("closed-as-drift", remote)
-            self.require_source()
+        original = self.original()
+        require(
+            original == (continuing or close_drift is not None),
+            "Inspect the original intent or start a new publish",
+        )
+        if close_drift is not None:
+            require(self.source_identity() == self.administration, "Original source worktree changed")
             remote = self.remote_head(self.repository)
-            if continuing and remote == self.repository.head:
-                self.review(pins_only=True)
-                self.control.unlink()
-                return self.result("session-published", remote)
-            require(remote == self.before, "Reviewed remote baseline changed; inspect without replay")
-            self.review()
-            with common_guard(self.git, [self.repository.root]) as stores:
-                require(stores == [self.common], "Original Git common store changed")
-                require_no_legacy_owner(self.common)
-                if not original:
-                    replace_document(self.control, self.intent)
-            self.require_source()
-            require(self.remote_head(self.repository) == self.before, "Remote drifted before push; inspect without replay")
-            self.git.call(
-                self.repository.root, "push", "--no-follow-tags", "--recurse-submodules=no", self.endpoint,
-                f"{self.repository.head}:refs/heads/{self.repository.branch}",
-                config=self.endpoint_config(self.repository),
+            require(
+                remote == close_drift and remote not in (self.before, self.repository.head),
+                "Only the exact observed drift can close this intent",
             )
-            observed = self.remote_head(self.repository)
-            require(observed == self.repository.head, "Remote did not confirm the intended commit; inspect without replay")
             self.control.unlink()
-            return self.result("session-published", observed)
+            return self.result("closed-as-drift", remote)
+        self.require_source()
+        remote = self.remote_head(self.repository)
+        if continuing and remote == self.repository.head:
+            self.review(pins_only=True)
+            self.control.unlink()
+            return self.result("session-published", remote)
+        require(remote == self.before, "Reviewed remote baseline changed; inspect without replay")
+        self.review()
+        if not original:
+            write_control(self.control, self.intent, create=True)
+        self.require_source()
+        require(
+            self.remote_head(self.repository) == self.before,
+            "Remote drifted before push; inspect without replay",
+        )
+        self.git.call(
+            self.repository.root,
+            "push",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+            self.endpoint,
+            f"{self.repository.head}:refs/heads/{self.repository.branch}",
+            config=self.endpoint_config(self.repository),
+        )
+        observed = self.remote_head(self.repository)
+        require(
+            observed == self.repository.head,
+            "Remote did not confirm the intended commit; inspect without replay",
+        )
+        self.control.unlink()
+        return self.result("session-published", observed)
 
 
 def session_publish_command(arguments, git):
     require(
-        arguments.policy is not None and arguments.selection is not None
-        and arguments.source_worktree is not None and arguments.repository is not None,
+        arguments.policy is not None
+        and arguments.selection is not None
+        and arguments.source_worktree is not None
+        and arguments.repository is not None,
         "Session publish requires a trusted policy, registered source and exact selection",
     )
-    require(not arguments.confirm_all_current and arguments.message is None, "Session publish never stages or commits")
+    require(
+        not arguments.confirm_all_current and arguments.message is None,
+        "Session publish never stages or commits",
+    )
     require(
         sum((arguments.confirm, arguments.dry_run, arguments.inspect_session)) == 1
         and (not (arguments.continue_operation or arguments.close_drift) or arguments.confirm)
@@ -1584,9 +1517,17 @@ def session_publish_command(arguments, git):
     )
     root = canonical(arguments.workspace, directory=True)
     require(not arguments.selection.is_relative_to(root), "Selection must remain outside the workspace")
-    require(arguments.close_drift is None or REVISION.fullmatch(arguments.close_drift), "Observed drift is invalid")
+    require(
+        arguments.close_drift is None or REVISION.fullmatch(arguments.close_drift),
+        "Observed drift is invalid",
+    )
     route = SessionPublish(
-        root, arguments.source_worktree, arguments.repository, read_document(arguments.selection), git, arguments.policy
+        root,
+        arguments.source_worktree,
+        arguments.repository,
+        read_document(arguments.selection),
+        git,
+        arguments.policy,
     )
     if arguments.inspect_session:
         return route.inspect()
@@ -1620,7 +1561,7 @@ class Integration(Workspace):
         self.selection = selection
         self.policy = policy
         self.policy_path = policy_path
-        policy_roots(self.root, policy)
+        require_policy_roots(self.root, policy)
         require(type(policy["protected"]) is list, "Malformed protected source inputs")
         for guarded in policy["protected"]:
             require(type(guarded) is dict and set(guarded) == {"root", "paths"}, "Malformed protected source")
@@ -1690,14 +1631,7 @@ class Integration(Workspace):
             )
 
     def control_path(self):
-        return super().control_path().with_name("git-workspace-integration.json")
-
-    def roots(self):
-        return [
-            self.root,
-            *(repository.root for repository in self.repositories),
-            *(repository.root for repository in self.source_repositories.values()),
-        ]
+        return super().control_path().with_name(INTEGRATION_CONTROL)
 
     def local_control(self):
         path = self.control_path()
@@ -1862,151 +1796,147 @@ class Integration(Workspace):
                 "Preview cannot continue an original integration",
             )
             return self.review_local()
-        with git_guard(self.git, self.roots(), self.control_path()):
-            canonical(self.policy_path, exclusive=True)
-            require(
-                json.loads(self.policy_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-                == self.policy,
-                "Integration policy changed before state capture",
-            )
-            control = self.local_control()
-            require(
-                (control is not None) == continue_operation,
-                "Inspect and explicitly continue the original integration",
-            )
-            self.review_local(control)
-            if control is None:
-                control = {
-                    "kind": "local-integration",
-                    "selection": self.selection,
-                    "policy": self.policy,
-                    "repositories": {
-                        repository.label: {"phase": "selected", "commit": None}
-                        for repository in self.repositories
-                    },
-                    "baselines": {
-                        label: encode_baseline(self.snapshot(source))
-                        for label, source in self.source_repositories.items()
-                    },
-                }
-                self.save_control(control, create=True)
-            for repository in self.repositories:
-                recorded = control["repositories"][repository.label]
-                source = self.source_repositories[repository.label]
-                if recorded["phase"] == "integrated":
-                    continue
-                if recorded["phase"] in {"selected", "commit-attempted"}:
-                    expected = decode_baseline(control["baselines"][repository.label])
-                    observed = self.git.text(source.root, "rev-parse", "HEAD")
-                    if recorded["phase"] == "commit-attempted" and observed != source.head:
+        git_identity(self.git, self.root)
+        control_file = self.control_path()
+        require(
+            not os.path.lexists(control_file.with_name(DELIVERY_CONTROL)),
+            "Reconcile the unfinished delivery in this checkout before integration",
+        )
+        require(
+            read_document(self.policy_path) == self.policy, "Integration policy changed before state capture"
+        )
+        control = self.local_control()
+        require(
+            (control is not None) == continue_operation,
+            "Inspect and explicitly continue the original integration",
+        )
+        self.review_local(control)
+        if control is None:
+            control = {
+                "kind": "local-integration",
+                "selection": self.selection,
+                "policy": self.policy,
+                "repositories": {
+                    repository.label: {"phase": "selected", "commit": None}
+                    for repository in self.repositories
+                },
+                "baselines": {
+                    label: encode_baseline(self.snapshot(source))
+                    for label, source in self.source_repositories.items()
+                },
+            }
+            self.save_control(control, create=True)
+        for repository in self.repositories:
+            recorded = control["repositories"][repository.label]
+            source = self.source_repositories[repository.label]
+            if recorded["phase"] == "integrated":
+                continue
+            if recorded["phase"] in {"selected", "commit-attempted"}:
+                expected = decode_baseline(control["baselines"][repository.label])
+                observed = self.git.text(source.root, "rev-parse", "HEAD")
+                if recorded["phase"] == "commit-attempted" and observed != source.head:
+                    self.verify_commit(source, observed)
+                    require(
+                        self.sources(source) == expected["sources"]
+                        and self.snapshot(source)["index"] == expected["index"],
+                        "Source/hook changed after original integration commit intent",
+                    )
+                else:
+                    require(
+                        self.snapshot(source) == expected,
+                        "Source/index changed before integration staging",
+                    )
+                    if repository.gitlinks:
+                        for path, label in repository.gitlinks.items():
+                            child = control["repositories"][label]
+                            require(
+                                child["phase"] == "integrated"
+                                and self.git.text(self.by_label[label].root, "rev-parse", "HEAD")
+                                == child["commit"],
+                                "Parent waits for verified canonical children",
+                            )
+                            self.git.call(
+                                source.root,
+                                "update-index",
+                                "--add",
+                                "--cacheinfo",
+                                "160000," + child["commit"] + "," + path,
+                            )
+                    staged_source = Repository(
+                        source.label,
+                        source.root,
+                        source.remote,
+                        source.branch,
+                        source.head,
+                        [],
+                        {path: mode for path, mode in source.paths.items() if path not in source.gitlinks},
+                        source.message,
+                    )
+                    if repository.gitlinks:
+                        changes = self.status(source)
+                        self.validate_paths(source, changes)
+                        for path, mode in staged_source.paths.items():
+                            if mode != "index" and any(
+                                change.path == path or change.original == path for change in changes
+                            ):
+                                self.git.call(source.root, "add", "--all", "--", path)
+                        staged = set(
+                            self.git.call(source.root, "diff", "--cached", "--name-only", "-z")
+                            .stdout.decode("utf-8")
+                            .split("\0")
+                        ) - {""}
+                        require(staged <= set(source.paths), "Parent index changed outside approved scope")
+                        changed = bool(staged)
+                    else:
+                        changed = self.stage(source)
+                    require(
+                        self.sources(source) == expected["sources"],
+                        "Source changed during integration staging",
+                    )
+                    if changed:
+                        recorded["phase"] = "commit-attempted"
+                        staged_state = self.snapshot(source)
+                        control["baselines"][repository.label] = encode_baseline(staged_state)
+                        self.save_control(control)
+                        self.git.call(source.root, "commit", "-m", source.message)
+                        observed = self.git.text(source.root, "rev-parse", "HEAD")
                         self.verify_commit(source, observed)
                         require(
                             self.sources(source) == expected["sources"]
-                            and self.snapshot(source)["index"] == expected["index"],
-                            "Source/hook changed after original integration commit intent",
+                            and self.snapshot(source)["index"] == staged_state["index"],
+                            "Source/hook changed during integration commit; inspect original intent",
                         )
-                    else:
-                        require(
-                            self.snapshot(source) == expected,
-                            "Source/index changed before integration staging",
-                        )
-                        if repository.gitlinks:
-                            for path, label in repository.gitlinks.items():
-                                child = control["repositories"][label]
-                                require(
-                                    child["phase"] == "integrated"
-                                    and self.git.text(self.by_label[label].root, "rev-parse", "HEAD")
-                                    == child["commit"],
-                                    "Parent waits for verified canonical children",
-                                )
-                                self.git.call(
-                                    source.root,
-                                    "update-index",
-                                    "--add",
-                                    "--cacheinfo",
-                                    "160000," + child["commit"] + "," + path,
-                                )
-                        staged_source = Repository(
-                            source.label,
-                            source.root,
-                            source.remote,
-                            source.branch,
-                            source.head,
-                            [],
-                            {
-                                path: mode
-                                for path, mode in source.paths.items()
-                                if path not in source.gitlinks
-                            },
-                            source.message,
-                        )
-                        if repository.gitlinks:
-                            changes = self.status(source)
-                            self.validate_paths(source, changes)
-                            for path, mode in staged_source.paths.items():
-                                if mode != "index" and any(
-                                    change.path == path or change.original == path for change in changes
-                                ):
-                                    self.git.call(source.root, "add", "--all", "--", path)
-                            staged = set(
-                                self.git.call(source.root, "diff", "--cached", "--name-only", "-z")
-                                .stdout.decode("utf-8")
-                                .split("\0")
-                            ) - {""}
-                            require(
-                                staged <= set(source.paths), "Parent index changed outside approved scope"
-                            )
-                            changed = bool(staged)
-                        else:
-                            changed = self.stage(source)
-                        require(
-                            self.sources(source) == expected["sources"],
-                            "Source changed during integration staging",
-                        )
-                        if changed:
-                            recorded["phase"] = "commit-attempted"
-                            staged_state = self.snapshot(source)
-                            control["baselines"][repository.label] = encode_baseline(staged_state)
-                            self.save_control(control)
-                            self.git.call(source.root, "commit", "-m", source.message)
-                            observed = self.git.text(source.root, "rev-parse", "HEAD")
-                            self.verify_commit(source, observed)
-                            require(
-                                self.sources(source) == expected["sources"]
-                                and self.snapshot(source)["index"] == staged_state["index"],
-                                "Source/hook changed during integration commit; inspect original intent",
-                            )
-                    recorded.update(phase="source-ready", commit=observed)
-                    control["baselines"][repository.label] = encode_baseline(self.snapshot(source))
-                    self.save_control(control)
-                require(
-                    self.snapshot(source) == decode_baseline(control["baselines"][repository.label]),
-                    "Source changed before canonical integration",
-                )
-                actual = self.git.text(repository.root, "rev-parse", "HEAD")
-                require(
-                    actual in {repository.head, recorded["commit"]},
-                    "Canonical target advanced outside the original intent",
-                )
-                if actual != recorded["commit"]:
-                    self.local_state(repository, repository.head, target=True)
-                    recorded["phase"] = "merge-attempted"
-                    self.save_control(control)
-                    self.git.call(repository.root, "merge", "--ff-only", "--no-autostash", recorded["commit"])
-                self.local_state(repository, recorded["commit"], target=True)
-                recorded["phase"] = "integrated"
+                recorded.update(phase="source-ready", commit=observed)
+                control["baselines"][repository.label] = encode_baseline(self.snapshot(source))
                 self.save_control(control)
-            self.verify_local(control)
-            result = {
-                "status": "locally-integrated",
-                "pushed": False,
-                "repositories": [
-                    {"label": repository.label, "commit": control["repositories"][repository.label]["commit"]}
-                    for repository in self.repositories
-                ],
-            }
-            self.control_path().unlink()
-            return result
+            require(
+                self.snapshot(source) == decode_baseline(control["baselines"][repository.label]),
+                "Source changed before canonical integration",
+            )
+            actual = self.git.text(repository.root, "rev-parse", "HEAD")
+            require(
+                actual in {repository.head, recorded["commit"]},
+                "Canonical target advanced outside the original intent",
+            )
+            if actual != recorded["commit"]:
+                self.local_state(repository, repository.head, target=True)
+                recorded["phase"] = "merge-attempted"
+                self.save_control(control)
+                self.git.call(repository.root, "merge", "--ff-only", "--no-autostash", recorded["commit"])
+            self.local_state(repository, recorded["commit"], target=True)
+            recorded["phase"] = "integrated"
+            self.save_control(control)
+        self.verify_local(control)
+        result = {
+            "status": "locally-integrated",
+            "pushed": False,
+            "repositories": [
+                {"label": repository.label, "commit": control["repositories"][repository.label]["commit"]}
+                for repository in self.repositories
+            ],
+        }
+        control_file.unlink()
+        return result
 
 
 def integration_command(arguments, git):
@@ -2048,7 +1978,8 @@ def integration_command(arguments, git):
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "operation", choices=("review", "apply", "inspect", "integrate", "inspect-integration", "publish-session")
+        "operation",
+        choices=("review", "apply", "inspect", "integrate", "inspect-integration", "publish-session"),
     )
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--selection", type=Path)
@@ -2070,7 +2001,12 @@ def main(arguments=None):
             print(json.dumps(result, sort_keys=True))
             return 0
         require(
-            not (arguments.source_worktree or arguments.repository or arguments.inspect_session or arguments.close_drift),
+            not (
+                arguments.source_worktree
+                or arguments.repository
+                or arguments.inspect_session
+                or arguments.close_drift
+            ),
             "Session publish options require publish-session",
         )
         if arguments.operation in {"integrate", "inspect-integration"}:
