@@ -112,6 +112,9 @@ class GitWorkspaceTest(unittest.TestCase):
             if entry.get("gitlinks"):
                 specification["gitlinks"] = entry["gitlinks"]
                 specification["allowedPaths"] = ["parent.txt"]
+            if entry.get("pinManifest"):
+                specification["pinManifest"] = entry["pinManifest"]
+                specification["allowedPaths"] = ["source.txt"]
             repositories.append(specification)
         return {"repositories": repositories, "protected": []}
 
@@ -155,6 +158,77 @@ class GitWorkspaceTest(unittest.TestCase):
         return delivery.SessionPublish(
             self.workspace, Path(selection["source"]), selection["label"], selection, git or self.git, policy
         )
+
+    def manifest_workspace(self):
+        self.workspace = self.base / "flat"
+        self.workspace.mkdir()
+        child, child_entry = self.repository("child")
+        parent, parent_entry = self.repository("parent")
+        registration = {"path": "pins.json", "children": ["child"]}
+        value = {"version": 1, "pins": {"child": child_entry["head"]}}
+        parent_entry["head"] = self.publish_commit(parent, json.dumps(value), path="pins.json")
+        self.command(parent, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        parent_entry["pinManifest"] = registration
+        parent_entry["paths"] = [{"path": "pins.json", "stage": "worktree"}]
+        policy_path = parent / ".git" / "fixture-policy.json"
+        document = self.policy() | {"sessionPublish": ["child", "parent"]}
+        policy_path.write_text(json.dumps(document), encoding="utf-8")
+        return child, child_entry, parent, parent_entry, policy_path, document
+
+    def test_manifest_delivery_captures_clean_pins_and_writes_only_observed_child(self):
+        child, child_entry, parent, parent_entry, path, policy = self.manifest_workspace()
+        (child / "source.txt").write_text("new child\n", encoding="utf-8", newline="\n")
+        pin_path = parent / "pins.json"
+        original = pin_path.read_bytes()
+        unrelated = {"version": 1, "pins": {"child": "a" * 40}}
+        pin_path.write_text(json.dumps(unrelated), encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "engine-managed pin manifest was edited"):
+            delivery.Workspace.from_policy(self.workspace, policy, self.git, "Update", path)
+        self.assertEqual(self.command(child, "rev-parse", "HEAD"), child_entry["head"])
+        pin_path.write_bytes(original)
+        route = delivery.Workspace.from_policy(self.workspace, policy, self.git, "Update", path)
+        self.assertEqual(route.apply(dry_run=True)["status"], "dry-run")
+        self.assertEqual(pin_path.read_bytes(), original)
+        self.assertFalse(route.control_path().exists())
+        self.assertEqual(route.apply()["status"], "delivered")
+        pin = self.command(child, "rev-parse", "HEAD")
+        self.assertEqual(self.command(child, "ls-remote", "--refs", "origin"), f"{pin}\trefs/heads/main")
+        self.assertEqual(json.loads(self.command(parent, "show", "HEAD:pins.json"))["pins"], {"child": pin})
+        self.assertEqual(self.command(parent, "status", "--porcelain"), "")
+        self.assertEqual(route.control_path().parent, parent / ".git")
+
+    def test_manifest_local_integration_stages_from_committed_local_child_without_push(self):
+        child, child_entry, parent, parent_entry, path, policy = self.manifest_workspace()
+        selection = copy.deepcopy(self.selection)
+        for entry in selection["repositories"]:
+            feature, branch, head = self.publish_source(entry, "feature-" + entry["label"])
+            entry["source"] = {"path": feature.as_posix(), "branch": branch, "head": head}
+            if entry["label"] == "child":
+                entry["paths"] = [{"path": "source.txt", "stage": "worktree"}]
+                (feature / "source.txt").write_text("local child\n", encoding="utf-8", newline="\n")
+        route = delivery.Integration(self.workspace, selection, self.git, policy, path)
+        self.assertEqual(route.integrate(dry_run=True)["status"], "integration-reviewed")
+        result = route.integrate()
+        self.assertFalse(result["pushed"])
+        after = self.command(child, "rev-parse", "HEAD")
+        self.assertNotEqual(after, child_entry["head"])
+        self.assertEqual(self.command(child, "ls-remote", "--refs", "origin"), f"{child_entry['head']}\trefs/heads/main")
+        self.assertEqual(json.loads(self.command(parent, "show", "HEAD:pins.json"))["pins"], {"child": after})
+        self.assertEqual(self.command(parent, "ls-remote", "--refs", "origin"), f"{parent_entry['head']}\trefs/heads/main")
+
+    def test_session_publish_checks_exact_manifest_delta_and_remote_reachability(self):
+        child, child_entry, parent, parent_entry, path, _ = self.manifest_workspace()
+        pin = self.publish_commit(child, "New reviewed child")
+        feature, branch, baseline = self.publish_source(parent_entry, "parent-feature")
+        self.publish_commit(feature, json.dumps({"version": 1, "pins": {"child": pin}}), "pins.json")
+        with self.assertRaisesRegex(delivery.DeliveryError, "exactly the changed manifest entries"):
+            self.publisher(self.publish_selection(parent_entry, feature, branch, baseline), path).preview()
+        selected = self.publish_selection(parent_entry, feature, branch, baseline, pins={"child": pin})
+        with self.assertRaisesRegex(delivery.DeliveryError, "merge-base failed"):
+            self.publisher(selected, path).preview()
+        self.command(child, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        self.assertEqual(self.publisher(selected, path).publish()["status"], "session-published")
+        self.assertEqual(self.command(parent, "rev-parse", "HEAD"), baseline)
 
     def test_publishes_exact_session_commit_without_touching_canonical_or_session_source(self):
         root, entry = self.repository("child")

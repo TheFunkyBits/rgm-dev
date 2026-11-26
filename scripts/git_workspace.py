@@ -270,6 +270,68 @@ class Repository:
     paths: dict[str, str]
     message: str
     gitlinks: dict[str, str] = field(default_factory=dict)
+    pin_manifest: "PinManifest | None" = None
+
+
+@dataclass(frozen=True)
+class PinManifest:
+    path: str
+    children: tuple[str, ...]
+
+    def parse(self, value):
+        document = json.loads(value, object_pairs_hook=unique_object)
+        require(
+            type(document) is dict and set(document) == {"version", "pins"}
+            and type(document["version"]) is int and document["version"] == 1
+            and type(document["pins"]) is dict and document["pins"].keys() == set(self.children)
+            and all(isinstance(pin, str) and REVISION.fullmatch(pin) for pin in document["pins"].values()),
+            "Malformed version 1 pin manifest",
+        )
+        return document["pins"]
+
+    def committed(self, git, root, revision):
+        tree = git.text(root, "ls-tree", "-r", "-z", revision)
+        entries = [record.split("\t", 1) for record in tree.split("\0") if record]
+        require(
+            all(path != ".gitmodules" and not metadata.startswith("160000 ") for metadata, path in entries),
+            "A manifest parent cannot also track submodule registration",
+        )
+        matches = [meta for meta, path in entries if path == self.path]
+        require(
+            len(matches) == 1 and matches[0].startswith("100644 blob "),
+            "Pin manifest is not a committed regular file",
+        )
+        return self.parse(git.text(root, "show", f"{revision}:{self.path}"))
+
+
+def pin_manifest(entry):
+    if "pinManifest" not in entry:
+        return None
+    value = entry["pinManifest"]
+    require(
+        "gitlinks" not in entry and type(value) is dict and set(value) == {"path", "children"},
+        "Pin manifest registration cannot mix formats",
+    )
+    path = portable(value["path"])
+    children = value["children"]
+    require(
+        type(children) is list and children
+        and all(isinstance(label, str) and LABEL.fullmatch(label) and label != entry["label"] for label in children)
+        and len(set(children)) == len(children),
+        "Pin manifest requires distinct registered child labels",
+    )
+    return PinManifest(path, tuple(children))
+
+
+def operation_root(workspace, entries):
+    require(type(entries) is list and all(type(entry) is dict for entry in entries), "Malformed repository list")
+    parents = [entry for entry in entries if "pinManifest" in entry]
+    if not parents:
+        return workspace
+    require(len(parents) == 1 and parents[0] is entries[-1], "Parent must be the last selected repository")
+    relative = portable(parents[0].get("root"))
+    require("/" not in relative, "Manifest parent must be an immediate workspace child")
+    return canonical(workspace / relative, directory=True)
 
 
 def git_identity(git, root):
@@ -330,11 +392,12 @@ class Workspace:
         require(
             type(selection["repositories"]) is list and selection["repositories"], "No selected repositories"
         )
+        self.owner = operation_root(self.root, selection["repositories"])
         self.repositories = []
         required = {"label", "root", "remote", "branch", "head", "outgoing", "paths", "message"}
         for entry in selection["repositories"]:
             require(
-                type(entry) is dict and required <= set(entry) <= required | {"gitlinks"},
+                type(entry) is dict and required <= set(entry) <= required | {"gitlinks", "pinManifest"},
                 "Malformed repository selection",
             )
             require(
@@ -374,6 +437,11 @@ class Workspace:
                 )
                 paths[path] = selected["stage"]
             links = entry.get("gitlinks", {})
+            manifest = pin_manifest(entry)
+            require(
+                manifest is None or paths.get(manifest.path) == "worktree",
+                "Parent manifest needs explicit managed worktree staging",
+            )
             require(type(links) is dict, "Gitlink mapping is invalid")
             for path, label in links.items():
                 portable(path)
@@ -393,6 +461,7 @@ class Workspace:
                     paths,
                     entry["message"],
                     links,
+                    manifest,
                 )
             )
         self.by_label = {repository.label: repository for repository in self.repositories}
@@ -402,6 +471,15 @@ class Workspace:
             "Repository roots must be distinct",
         )
         for position, repository in enumerate(self.repositories):
+            if repository.pin_manifest:
+                require(
+                    repository.root == self.owner
+                    and all(
+                        label in self.by_label and self.by_label[label].root.parent == self.root
+                        for label in repository.pin_manifest.children
+                    ),
+                    "Manifest pin targets must be registered sibling checkouts",
+                )
             if repository.gitlinks:
                 require(position == len(self.repositories) - 1, "Parent must be the last selected repository")
                 for path, label in repository.gitlinks.items():
@@ -421,7 +499,7 @@ class Workspace:
             required = {"label", "root", "remote", "branch"}
             require(
                 type(specification) is dict
-                and required <= set(specification) <= required | {"allowedPaths", "gitlinks"},
+                and required <= set(specification) <= required | {"allowedPaths", "gitlinks", "pinManifest"},
                 "Malformed policy repository",
             )
             require(
@@ -446,6 +524,15 @@ class Workspace:
                 entry["gitlinks"] = specification["gitlinks"]
                 entry["paths"] = [{"path": path, "stage": "worktree"} for path in entry["gitlinks"]]
                 require("allowedPaths" in specification, "Parent source eligibility must be explicit")
+            manifest = pin_manifest(specification)
+            if manifest:
+                entry["pinManifest"] = specification["pinManifest"]
+                entry["paths"] = [{"path": manifest.path, "stage": "worktree"}]
+                require(
+                    type(specification.get("allowedPaths")) is list
+                    and manifest.path not in specification["allowedPaths"],
+                    "The engine-managed manifest cannot be an ordinary eligible path",
+                )
             allowed = specification.get("allowedPaths")
             require(allowed is None or type(allowed) is list, "Malformed source eligibility")
             if allowed is not None:
@@ -464,6 +551,10 @@ class Workspace:
                 for path in (change.path, change.original):
                     if path is None or path in repository.gitlinks:
                         continue
+                    require(
+                        not repository.pin_manifest or path != repository.pin_manifest.path,
+                        "The engine-managed pin manifest was edited",
+                    )
                     allowed = eligibility[repository.label]
                     require(allowed is None or path in allowed, "Current parent/source path is not eligible")
                     mode = (
@@ -618,6 +709,34 @@ class Workspace:
                     "Partially staged source needs index preservation or explicit whole-file approval",
                 )
 
+    def verify_manifest(self, repository, revision, *, clean=False):
+        manifest = repository.pin_manifest
+        committed = manifest.committed(self.git, repository.root, revision)
+        if clean:
+            path = canonical(repository.root / manifest.path, exclusive=True)
+            require(
+                manifest.parse(path.read_bytes()) == committed
+                and all(manifest.path not in (change.path, change.original) for change in self.status(repository))
+                and self.git.text(repository.root, "rev-parse", f":{manifest.path}")
+                == self.git.text(repository.root, "rev-parse", f"{revision}:{manifest.path}"),
+                "The engine-managed pin manifest was edited",
+            )
+        return committed
+
+    def stage_manifest(self, repository, pins, sources):
+        manifest = repository.pin_manifest
+        path = canonical(repository.root / manifest.path, exclusive=True)
+        original = path.read_bytes()
+        require(original == sources[manifest.path], "Captured pin manifest changed")
+        if manifest.parse(original) == pins:
+            return sources
+        document = {"version": 1, "pins": pins}
+        write_control(path, document)
+        return sources | {manifest.path: (json.dumps(document, sort_keys=True) + "\n").encode("utf-8")}
+
+    def expected_pins(self, repository, control):
+        return {label: control["repositories"][label]["commit"] for label in repository.pin_manifest.children}
+
     def preflight(self, repository, recorded=None):
         root = repository.root
         expected_head = recorded.get("commit") or repository.head if recorded else repository.head
@@ -675,6 +794,8 @@ class Workspace:
             self.git.call(root, *arguments)
         if repository.gitlinks:
             self.require_registration(repository)
+        if repository.pin_manifest:
+            self.verify_manifest(repository, expected_head, clean=not recorded or recorded["phase"] == "selected")
         return {
             "label": repository.label,
             "branch": repository.branch,
@@ -708,11 +829,11 @@ class Workspace:
 
     def control_path(self):
         require(
-            Path(self.git.text(self.root, "rev-parse", "--show-toplevel")) == self.root,
+            Path(self.git.text(self.owner, "rev-parse", "--show-toplevel")) == self.owner,
             "Workspace control requires its explicit Git root",
         )
         path = Path(
-            self.git.text(self.root, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL)
+            self.git.text(self.owner, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL)
         )
         require(path.is_absolute(), "Operation control path must be absolute")
         canonical(path.parent, directory=True)
@@ -894,7 +1015,7 @@ class Workspace:
         return {"status": "inspected", "repositories": results}
 
     def require_children(self, repository, control):
-        if not repository.gitlinks:
+        if not (repository.gitlinks or repository.pin_manifest):
             return
         for selected in self.repositories[:-1]:
             recorded = control["repositories"][selected.label]
@@ -963,9 +1084,12 @@ class Workspace:
             )
             return
         if recorded["commit"] is None:
+            sources = baseline["sources"]
+            if repository.pin_manifest:
+                sources = self.stage_manifest(repository, self.expected_pins(repository, control), sources)
             changed = self.stage(repository)
             require(
-                self.sources(repository) == baseline["sources"], "Source changed concurrently during staging"
+                self.sources(repository) == sources, "Source changed concurrently during staging"
             )
             if changed:
                 staged_state = self.snapshot(repository)
@@ -976,7 +1100,7 @@ class Workspace:
                 commit = self.git.text(repository.root, "rev-parse", "HEAD")
                 self.verify_commit(repository, commit)
                 require(
-                    self.sources(repository) == baseline["sources"]
+                    self.sources(repository) == sources
                     and self.snapshot(repository)["index"] == staged_state["index"],
                     "Source/hook changed during commit; inspect before push",
                 )
@@ -989,6 +1113,11 @@ class Workspace:
             self.git.text(repository.root, "rev-parse", "HEAD") == recorded["commit"],
             "Intended commit drifted before push",
         )
+        if repository.pin_manifest:
+            require(
+                self.verify_manifest(repository, recorded["commit"]) == self.expected_pins(repository, control),
+                "Parent pins differ from the observed child commits; do not push",
+            )
         self.require_destination(repository)
         remote = self.git.remote_head(repository)
         if remote == recorded["commit"]:
@@ -1022,7 +1151,7 @@ class Workspace:
             result["status"] = "dry-run"
             return result
         control_file = self.control_path()
-        for root in {self.root, *(repository.root for repository in self.repositories)}:
+        for root in {self.owner, *(repository.root for repository in self.repositories)}:
             git_identity(self.git, root)
         require(
             not os.path.lexists(control_file.with_name(INTEGRATION_CONTROL)),
@@ -1066,6 +1195,13 @@ class Workspace:
             and all(
                 not self.status(repository) and not repository.outgoing for repository in self.repositories
             )
+            and all(
+                not repository.pin_manifest
+                or self.verify_manifest(repository, repository.head) == {
+                    label: self.by_label[label].head for label in repository.pin_manifest.children
+                }
+                for repository in self.repositories
+            )
         ):
             return {
                 "status": "nothing-to-do",
@@ -1098,7 +1234,7 @@ class Workspace:
         else:
             self.save_control(control)
         for repository in self.repositories:
-            if repository.gitlinks:
+            if repository.gitlinks or repository.pin_manifest:
                 baseline = baselines[repository.label]
                 require(
                     self.snapshot(repository) == baseline,
@@ -1112,6 +1248,11 @@ class Workspace:
                 and self.git.text(repository.root, "rev-parse", "HEAD") == recorded["commit"],
                 "Delivered ref drifted before completion",
             )
+            if repository.pin_manifest:
+                require(
+                    self.verify_manifest(repository, recorded["commit"]) == self.expected_pins(repository, control),
+                    "Committed parent manifest does not select the delivered child commits",
+                )
             if repository.gitlinks:
                 entries = self.git.call(
                     repository.root, "ls-tree", "-rz", "--full-tree", "HEAD", "--", *repository.gitlinks
@@ -1146,12 +1287,14 @@ class Workspace:
 
 def policy_command(arguments, git):
     root = canonical(arguments.workspace, directory=True)
-    require(
-        Path(git.text(root, "rev-parse", "--show-toplevel")) == root, "Policy workspace is not its Git root"
-    )
     policy_path = canonical(arguments.policy, exclusive=True)
     document = json.loads(policy_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    control_file = Path(git.text(root, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL))
+    require_policy(document)
+    owner = operation_root(root, document["repositories"])
+    require(Path(git.text(owner, "rev-parse", "--show-toplevel")) == owner, "Policy Git root is not its owner")
+    if owner != root:
+        require(policy_path.is_relative_to(owner), "Manifest policy must be inside its parent checkout")
+    control_file = Path(git.text(owner, "rev-parse", "--path-format=absolute", "--git-path", DELIVERY_CONTROL))
     canonical(control_file.parent, directory=True)
 
     def selected_route():
@@ -1162,6 +1305,7 @@ def policy_command(arguments, git):
                 type(original) is dict and "selection" in original, "Original delivery control is malformed"
             )
             route = Workspace(root, original["selection"], git)
+            require(route.owner == owner, "Original delivery control belongs to another layout")
             route.policy = document
             route.policy_path = policy_path
             return route
@@ -1195,7 +1339,7 @@ class SessionPublish:
             required = {"label", "root", "remote", "branch"}
             require(
                 type(entry) is dict
-                and required <= set(entry) <= required | {"gitlinks", "allowedPaths"}
+                and required <= set(entry) <= required | {"gitlinks", "allowedPaths", "pinManifest"}
                 and isinstance(entry["label"], str)
                 and LABEL.fullmatch(entry["label"])
                 and entry["label"] not in self.specifications,
@@ -1262,6 +1406,7 @@ class SessionPublish:
             "administration": self.administration.as_posix(),
         }
         self.gitlinks = specification.get("gitlinks", {})
+        self.manifest = pin_manifest(specification)
         self.pins = selection["pins"]
         require(type(self.gitlinks) is dict and type(self.pins) is dict, "Malformed parent pin selection")
         for path, child_label in self.gitlinks.items():
@@ -1272,8 +1417,19 @@ class SessionPublish:
                 and self.specifications[child_label]["root"] == portable(path),
                 "Parent gitlink differs from the registered child",
             )
+        if self.manifest:
+            require(
+                self.target == operation_root(self.root, self.policy["repositories"])
+                and policy_path.is_relative_to(self.target)
+                and all(
+                    child in self.specifications and "/" not in self.specifications[child]["root"]
+                    and self.specifications[child]["root"] != "."
+                    for child in self.manifest.children
+                ),
+                "Manifest targets must be registered sibling checkouts",
+            )
         require(
-            self.pins.keys() <= self.gitlinks.keys()
+            self.pins.keys() <= (set(self.manifest.children) if self.manifest else self.gitlinks.keys())
             and all(isinstance(commit, str) and REVISION.fullmatch(commit) for commit in self.pins.values()),
             "Every approved pin must name a registered child and full commit",
         )
@@ -1281,7 +1437,13 @@ class SessionPublish:
         if self.allowed is not None:
             require(type(self.allowed) is list, "Malformed source eligibility")
             self.allowed = {portable(path) for path in self.allowed} | self.gitlinks.keys()
-        require(not self.gitlinks or self.allowed is not None, "Parent source eligibility must be explicit")
+        require(
+            not (self.gitlinks or self.manifest) or self.allowed is not None,
+            "Parent source eligibility must be explicit",
+        )
+        if self.manifest:
+            require(self.manifest.path not in self.allowed, "The manifest is not an ordinary eligible path")
+            self.allowed.add(self.manifest.path)
         self.protected = self.protected_paths(specification["root"])
 
     def policy_root(self, specification):
@@ -1371,7 +1533,7 @@ class SessionPublish:
         return {portable(path) for path in result.split("\0")[:-1]}
 
     def verify_parent_paths(self, commit, paths):
-        if not self.gitlinks:
+        if not (self.gitlinks or self.manifest):
             return
         for path in paths:
             observed = self.git.text(self.repository.root, "ls-tree", "-z", commit, "--", path)
@@ -1390,6 +1552,13 @@ class SessionPublish:
     def review(self, *, pins_only=False):
         root = self.repository.root
         head = self.repository.head
+        if self.manifest:
+            before = self.manifest.committed(self.git, root, self.before)
+            require(
+                self.manifest.committed(self.git, root, head) == before | self.pins
+                and all(before[label] != value for label, value in self.pins.items()),
+                "Approved pins must match exactly the changed manifest entries",
+            )
         if not pins_only:
             if self.git.outgoing(root, self.before, head) != self.selection["outgoing"]:
                 raise DeliveryError("Outgoing commits differ from the approved range")
@@ -1404,11 +1573,18 @@ class SessionPublish:
                     "Outgoing parent/source path is not eligible",
                 )
                 self.verify_parent_paths(commit, paths)
-            changed = self.paths("diff", self.before, head, "--") & self.gitlinks.keys()
-            require(changed == self.pins.keys(), "Approved pins must match exactly the changed gitlinks")
-            self.verify_parent_paths(head, changed)
+                if self.manifest:
+                    intermediate = self.manifest.committed(self.git, root, commit)
+                    require(
+                        all(value in {before[label], self.pins.get(label)} for label, value in intermediate.items()),
+                        "An outgoing commit contains an unapproved pin",
+                    )
+            if not self.manifest:
+                changed = self.paths("diff", self.before, head, "--") & self.gitlinks.keys()
+                require(changed == self.pins.keys(), "Approved pins must match exactly the changed gitlinks")
+                self.verify_parent_paths(head, changed)
         for path, pin in self.pins.items():
-            child = self.specifications[self.gitlinks[path]]
+            child = self.specifications[path if self.manifest else self.gitlinks[path]]
             repository = self.destination(child, self.policy_root(child))
             git_identity(self.git, repository.root)
             tip = self.remote_head(repository)
@@ -1562,6 +1738,8 @@ class Integration(Workspace):
         self.policy = policy
         self.policy_path = policy_path
         require_policy_roots(self.root, policy)
+        if self.owner != self.root:
+            require(policy_path.is_relative_to(self.owner), "Manifest policy must be inside its parent checkout")
         require(type(policy["protected"]) is list, "Malformed protected source inputs")
         for guarded in policy["protected"]:
             require(type(guarded) is dict and set(guarded) == {"root", "paths"}, "Malformed protected source")
@@ -1577,7 +1755,7 @@ class Integration(Workspace):
         for repository, specification in zip(self.repositories, policy["repositories"]):
             require(repository.outgoing == [], "Local integration does not approve outgoing pushes")
             require(
-                set(specification) <= {"label", "root", "remote", "branch", "gitlinks", "allowedPaths"},
+                set(specification) <= {"label", "root", "remote", "branch", "gitlinks", "pinManifest", "allowedPaths"},
                 "Malformed policy repository",
             )
             require(
@@ -1586,14 +1764,16 @@ class Integration(Workspace):
                 == repository.root
                 and specification.get("remote") == repository.remote
                 and specification.get("branch") == repository.branch
-                and specification.get("gitlinks", {}) == repository.gitlinks,
+                and specification.get("gitlinks", {}) == repository.gitlinks
+                and pin_manifest(specification) == repository.pin_manifest,
                 "Integration target differs from registered policy",
             )
             allowed = specification.get("allowedPaths")
             require(allowed is None or type(allowed) is list, "Malformed source eligibility")
             if allowed is not None:
                 require(
-                    set(repository.paths) <= {portable(path) for path in allowed} | set(repository.gitlinks),
+                    set(repository.paths) <= {portable(path) for path in allowed} | set(repository.gitlinks)
+                    | ({repository.pin_manifest.path} if repository.pin_manifest else set()),
                     "Parent/source integration path is not eligible",
                 )
             source = sources[repository.label]
@@ -1628,6 +1808,7 @@ class Integration(Workspace):
                 repository.paths,
                 repository.message,
                 repository.gitlinks,
+                repository.pin_manifest,
             )
 
     def control_path(self):
@@ -1741,6 +1922,13 @@ class Integration(Workspace):
             self.local_state(source, source_head)
             if repository.gitlinks:
                 self.require_registration(repository)
+            if repository.pin_manifest:
+                target_pins = self.verify_manifest(repository, target_head, clean=True)
+                source_pins = self.verify_manifest(
+                    source, source_head, clean=not control or recorded["phase"] == "selected"
+                )
+                if not control:
+                    require(source_pins == target_pins, "Only integration may update the pin manifest")
             self.git.call(source.root, "merge-base", "--is-ancestor", repository.head, source_head)
             changed = set(
                 self.git.call(
@@ -1788,6 +1976,12 @@ class Integration(Workspace):
                     == control["repositories"][label]["commit"],
                     "Parent pin differs from the observed canonical child",
                 )
+            if repository.pin_manifest:
+                require(
+                    self.verify_manifest(repository, control["repositories"][repository.label]["commit"])
+                    == self.expected_pins(repository, control),
+                    "Parent manifest differs from the observed canonical children",
+                )
 
     def integrate(self, *, dry_run=False, continue_operation=False):
         if dry_run:
@@ -1796,7 +1990,7 @@ class Integration(Workspace):
                 "Preview cannot continue an original integration",
             )
             return self.review_local()
-        git_identity(self.git, self.root)
+        git_identity(self.git, self.owner)
         control_file = self.control_path()
         require(
             not os.path.lexists(control_file.with_name(DELIVERY_CONTROL)),
@@ -1833,6 +2027,7 @@ class Integration(Workspace):
                 continue
             if recorded["phase"] in {"selected", "commit-attempted"}:
                 expected = decode_baseline(control["baselines"][repository.label])
+                sources = expected["sources"]
                 observed = self.git.text(source.root, "rev-parse", "HEAD")
                 if recorded["phase"] == "commit-attempted" and observed != source.head:
                     self.verify_commit(source, observed)
@@ -1862,6 +2057,15 @@ class Integration(Workspace):
                                 "--cacheinfo",
                                 "160000," + child["commit"] + "," + path,
                             )
+                    if repository.pin_manifest:
+                        for label in repository.pin_manifest.children:
+                            child = control["repositories"][label]
+                            require(
+                                child["phase"] == "integrated"
+                                and self.git.text(self.by_label[label].root, "rev-parse", "HEAD") == child["commit"],
+                                "Parent waits for verified canonical children",
+                            )
+                        sources = self.stage_manifest(source, self.expected_pins(repository, control), sources)
                     staged_source = Repository(
                         source.label,
                         source.root,
@@ -1890,7 +2094,7 @@ class Integration(Workspace):
                     else:
                         changed = self.stage(source)
                     require(
-                        self.sources(source) == expected["sources"],
+                        self.sources(source) == sources,
                         "Source changed during integration staging",
                     )
                     if changed:
@@ -1902,10 +2106,15 @@ class Integration(Workspace):
                         observed = self.git.text(source.root, "rev-parse", "HEAD")
                         self.verify_commit(source, observed)
                         require(
-                            self.sources(source) == expected["sources"]
+                            self.sources(source) == sources
                             and self.snapshot(source)["index"] == staged_state["index"],
                             "Source/hook changed during integration commit; inspect original intent",
                         )
+                if repository.pin_manifest:
+                    require(
+                        self.verify_manifest(source, observed) == self.expected_pins(repository, control),
+                        "Intended parent pins differ from the observed canonical children",
+                    )
                 recorded.update(phase="source-ready", commit=observed)
                 control["baselines"][repository.label] = encode_baseline(self.snapshot(source))
                 self.save_control(control)

@@ -69,8 +69,10 @@ python -B scripts/git_workspace.py apply --workspace <root> --policy <caller-pol
 ```
 
 The strict policy contains `repositories` and `protected`. Repository records declare `label`, relative
-`root`, credential-free canonical `remote` and `branch`; a final parent adds `gitlinks` and explicit
-`allowedPaths`. Protected records declare a selected `root` and exact `paths`. Topology, destinations
+`root`, credential-free canonical `remote` and `branch`; a final parent adds `pinManifest` or
+legacy `gitlinks`, and explicit `allowedPaths`. A manifest parent is a direct child of the
+workspace and holds the policy and operation controls. Protected records declare a selected
+`root` and exact `paths`. Topology, destinations
 and eligibility are private/caller-owned; this generic tool does not discover a project layout.
 Initial policy/launcher installation and protected authority updates use reviewed selection. All-current
 approval captures exact nonignored paths and HEADs internally, preserves staged-only content, and explicitly
@@ -89,7 +91,7 @@ python -B scripts/git_workspace.py apply --continue --confirm --workspace <root>
 ```
 
 The selection has exactly a `repositories` array in delivery order. Each entry supplies `label`,
-workspace-relative `root` (`.` for the parent), credential-free canonical `remote`, `branch`,
+workspace-relative `root` (`.` for a legacy Git workspace), credential-free canonical `remote`, `branch`,
 full reviewed `head`, approved oldest-first `outgoing` commit IDs, exact `paths` and `message`.
 Each path entry is `{"path":"relative/file","stage":"worktree"}`. `index` preserves already-staged
 content and any separate unstaged edits; `whole` explicitly approves replacing a partially staged
@@ -97,11 +99,15 @@ path with its whole worktree file. Both rename endpoints need approval. No direc
 ignored-file or blanket staging is supported; an approved index-only deletion never reads the
 retained worktree path.
 
-The final parent entry additionally names every registered child in `gitlinks`, mapping each
-parent-relative child leaf to its earlier selected label. Include unchanged children with empty
+The final parent can declare `pinManifest: {"path":"relative/file.json","children":["child"]}`.
+The tracked regular JSON file has `version: 1` and a `pins` map of exactly those registered sibling
+labels to full SHAs. Include its path with `stage: "worktree"` in a reviewed selection, but not
+in policy `allowedPaths`: the engine rejects hand edits and writes pins from observed commits.
+A legacy parent instead names every registered child in `gitlinks`, mapping each parent-relative
+leaf to its earlier selected label. Include unchanged children with empty
 `paths` and `outgoing` arrays; they are skipped without empty commits. A one-time extra repository
 may be explicitly selected before the parent without becoming a registered child. The parent
-waits for all selected targets, then stages only approved gitlinks selecting their observed pushed
+waits for all selected targets, then stages only approved pins selecting their observed pushed
 commits. Repository topology, path selections and messages remain caller-owned, never hardcoded here.
 
 All targets are preflighted before Git source/index/ref mutation. Refuse unexpected staged paths,
@@ -138,7 +144,8 @@ Explicit local integration uses the same reviewed selection fields and caller-ow
 an additional `source` per repository: `{ "path": "<absolute-feature-worktree>", "branch": "<feature>",
 "head": "<full-reviewed-commit>" }`. `head` outside `source` remains the expected canonical target
 tip. `outgoing` is empty: this route approves no push. An unchanged dependency uses `source: null`
-and empty `paths`; the parent uses its own feature worktree with explicit gitlink paths. Incoming
+and empty `paths`; the parent uses its own feature worktree with the managed manifest path or
+explicit legacy gitlink paths. Incoming
 committed differences and new staged source must stay within the exact selected paths. Parent
 source eligibility and registered child topology come from the same caller policy as delivery.
 
@@ -178,7 +185,8 @@ python -B scripts/git_workspace.py publish-session --workspace <trusted-root> --
 
 Use `--dry-run` instead of `--confirm` for optional read-only review. The route checks exact ancestry,
 outgoing history, approved destination, and protected paths. For a parent, `pins` maps every changed
-gitlink path to its exact full SHA; other pins stay unchanged. Each approved SHA must be observed at
+manifest child label (or legacy gitlink path) to its exact full SHA; other pins stay unchanged.
+Each approved SHA must be observed at
 or be locally provable as an ancestor of its registered child branch's live tip. No implicit fetch
 fills missing Git history. Select the parent independently after the child work has landed.
 
