@@ -1,6 +1,6 @@
 # RGM Developer Tooling Agent Guidance
 
-This public guide applies to standalone checkouts; no private parent or inputs are required.
+When working in a selected RGM workspace, read `..\main\AGENTS.md` relative to this repository's root before starting.
 Read [README.md](README.md) before CLI/check/delivery work and
 [gradle-plugins/README.md](gradle-plugins/README.md) before JVM plugin work. Links do not load instructions.
 

@@ -1,8 +1,8 @@
 # RGM Dev
 
 Public shared developer tooling for `TheFunkyBits/rgm-dev`. Consumers
-retain their configuration and invoke CLI tools or the included Gradle plugin. The private
-aggregation parent is optional. Runtime, private operator and release contracts retain their
+retain their configuration and invoke CLI tools or the included Gradle plugin. Runtime,
+private operator and release contracts retain their
 owners; this repository is not an app snapshot-tag member.
 
 ## Style And EOF
@@ -220,9 +220,9 @@ the action path, validates distinct confined roots, explicitly provisions tools,
 Consumer jobs own events, permissions, environments, timeouts and matrices. They must separately
 check out target at `target/` and public dev at `rgm-dev/`, select one reviewed full SHA through
 `RGM_DEV_REVISION`, disable persisted checkout credentials and use `./rgm-dev/actions/style`.
-No moving ref, private-parent checkout, private token or `pull_request_target` is needed.
+No moving ref, private checkout, private token, or `pull_request_target` is needed.
 
-Repository creation, commits/pushes, CI ref configuration and parent registration require their
+Repository creation, commits/pushes, CI ref configuration and workspace registration require their
 applicable approvals. Owner CI is configured for generic Python and Gradle TestKit contracts on
 Windows and Linux; configured jobs and published source are not evidence of a hosted pass.
 Hosted qualification has not been executed for this rollout. Consumer pins select reviewed source,
