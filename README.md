@@ -132,45 +132,6 @@ Completion removes this operation's
 control, not independent records, tags or history. JSON outcomes go to stdout; sanitized failures
 go to stderr. Hooks and push-triggered source CI retain their owning behavior and approvals.
 
-### Local Integration
-
-Each session owns its linked worktrees. Local integration and canonical delivery require
-explicit approval for the selected top-level changes, with only one approved writer to each
-affected checkout at a time. This is a caller responsibility, not a reservation made by the
-CLI. There are no custom common-store or session Git locks; Git's native index and ref
-protections still apply. Read-only review, preview, and inspection are not reservations.
-
-Explicit local integration uses the same reviewed selection fields and caller-owned policy, with
-an additional `source` per repository: `{ "path": "<absolute-feature-worktree>", "branch": "<feature>",
-"head": "<full-reviewed-commit>" }`. `head` outside `source` remains the expected canonical target
-tip. `outgoing` is empty: this route approves no push. An unchanged dependency uses `source: null`
-and empty `paths`; the parent uses its own feature worktree with the managed manifest path or
-explicit legacy gitlink paths. Incoming
-committed differences and new staged source must stay within the exact selected paths. Parent
-source eligibility and registered child topology come from the same caller policy as delivery.
-
-```text
-python -B scripts/git_workspace.py integrate --workspace <canonical-root> --policy <caller-policy.json> --selection <external-reviewed.json> --git <absolute-git> --dry-run
-python -B scripts/git_workspace.py integrate --workspace <canonical-root> --policy <caller-policy.json> --selection <external-reviewed.json> --git <absolute-git> --confirm
-python -B scripts/git_workspace.py inspect-integration --workspace <canonical-root> --policy <caller-policy.json> --selection <external-reviewed.json> --git <absolute-git>
-python -B scripts/git_workspace.py integrate --workspace <canonical-root> --policy <caller-policy.json> --selection <external-reviewed.json> --git <absolute-git> --continue --confirm
-```
-
-All target/source identity, clean-index, expected-tip, scope and ancestry checks precede canonical
-mutation. Source commits are exact-scoped; canonical targets advance fast-forward-only. Parent
-pins select the observed integrated child commits. A divergent/stale selection refuses: reconcile
-and verify in owned feature worktrees rather than implicitly rebase, stash, reset or force.
-Local integration never fetches, pushes, tags or publishes. Original intent/captured state is
-retained as `git-workspace-integration.json` in the selected workspace's Git administration;
-inspect an interruption and explicitly continue only that original selection. Finish or
-reconcile unfinished work before starting another mutation of the same checkout. Do not replay
-a fresh selection over an earlier intent. Unrelated worktree intents do not block operations.
-
-When adopting this engine, finish or reconcile older operations that would overlap its approved
-writes. Leave old lock files and ownership sidecars untouched. They are no longer read by this
-engine, but the original operation records still belong to their owners. Use the reviewed
-integration/delivery route for authority changes.
-
 ### Direct Session Publish
 
 An optional `sessionPublish` array in the trusted caller policy lists eligible repository labels;
@@ -196,6 +157,10 @@ tracking refs, pushes tags/submodules, or rewrites history. Do not select protec
 Remote branch rules still apply. The last remote observation is not a reservation: concurrent
 divergent pushes to the same branch cannot both succeed.
 
+This command reports `session-published` only after observing the intended remote tip. It does not
+fetch. A caller that refreshes top-level tracking should do so separately after that success, without
+moving any local branch or retrying the push if its fetch fails.
+
 The session publish intent lives only in the source worktree's Git administration and is
 created without replacing an earlier intent. It records recovery state, not a reservation.
 Different session worktrees can publish concurrently even when they share one Git common store.
@@ -206,6 +171,8 @@ tip. Explicit `--continue --confirm` verifies or continues only the original int
 an observed push. For incompatible drift, `--close-drift <exact-observed-tip> --confirm` closes only
 that intent without claiming delivery. Reconcile in the owned worktree and review a new selection
 separately. Do not remove another worktree's controls or bypass hooks/remote rules.
+Resolve retained checkout operations with their original tooling before starting an overlapping
+delivery. Do not rewrite or delete an earlier operation to make the new route start.
 
 Focused tests: `python -B -m unittest discover -s scripts/tests -p test_git_workspace.py`.
 They use only synthetic worktrees and local bare remotes; host qualification requires actual execution.

@@ -1,6 +1,8 @@
 """Synthetic independent repositories and source-only Git delivery contracts."""
 
+from contextlib import redirect_stderr
 import copy
+from io import StringIO
 import json
 import shutil
 import subprocess
@@ -197,25 +199,6 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.command(parent, "status", "--porcelain"), "")
         self.assertEqual(route.control_path().parent, parent / ".git")
 
-    def test_manifest_local_integration_stages_from_committed_local_child_without_push(self):
-        child, child_entry, parent, parent_entry, path, policy = self.manifest_workspace()
-        selection = copy.deepcopy(self.selection)
-        for entry in selection["repositories"]:
-            feature, branch, head = self.publish_source(entry, "feature-" + entry["label"])
-            entry["source"] = {"path": feature.as_posix(), "branch": branch, "head": head}
-            if entry["label"] == "child":
-                entry["paths"] = [{"path": "source.txt", "stage": "worktree"}]
-                (feature / "source.txt").write_text("local child\n", encoding="utf-8", newline="\n")
-        route = delivery.Integration(self.workspace, selection, self.git, policy, path)
-        self.assertEqual(route.integrate(dry_run=True)["status"], "integration-reviewed")
-        result = route.integrate()
-        self.assertFalse(result["pushed"])
-        after = self.command(child, "rev-parse", "HEAD")
-        self.assertNotEqual(after, child_entry["head"])
-        self.assertEqual(self.command(child, "ls-remote", "--refs", "origin"), f"{child_entry['head']}\trefs/heads/main")
-        self.assertEqual(json.loads(self.command(parent, "show", "HEAD:pins.json"))["pins"], {"child": after})
-        self.assertEqual(self.command(parent, "ls-remote", "--refs", "origin"), f"{parent_entry['head']}\trefs/heads/main")
-
     def test_session_publish_checks_exact_manifest_delta_and_remote_reachability(self):
         child, child_entry, parent, parent_entry, path, _ = self.manifest_workspace()
         pin = self.publish_commit(child, "New reviewed child")
@@ -245,9 +228,16 @@ class GitWorkspaceTest(unittest.TestCase):
         refs = {path: self.command(path, "show-ref") for path in (root, other)}
         session_status = self.command(source, "status", "--porcelain=v1")
         route = self.publisher(self.publish_selection(entry, source, branch, baseline), self.publish_policy())
-        self.assertEqual(route.preview()["status"], "publish-reviewed")
-        self.assertFalse(route.control.exists())
-        self.assertEqual(route.publish()["commit"], intended)
+        with patch.object(self.git, "call", wraps=self.git.call) as calls:
+            self.assertEqual(route.preview()["status"], "publish-reviewed")
+            self.assertFalse(route.control.exists())
+            self.assertEqual(route.publish()["commit"], intended)
+        top_level_commands = {call.args[1:] for call in calls.call_args_list if call.args[0] in refs}
+        self.assertLessEqual(top_level_commands, {
+            ("rev-parse", "--show-toplevel"),
+            ("rev-parse", "--path-format=absolute", "--git-common-dir"),
+            ("worktree", "list", "--porcelain", "-z"),
+        })
         self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{intended}\trefs/heads/main")
         self.assertEqual(index.read_bytes(), canonical_index)
         self.assertEqual((root / "source.txt").read_text(encoding="utf-8"), "Canonical dirty\n")
@@ -441,199 +431,6 @@ class GitWorkspaceTest(unittest.TestCase):
         other = self.command(parent_source, "ls-tree", selection["head"], "--", "other")
         self.assertEqual(other, f"160000 commit {other_entry['head']}\tother")
 
-    def integration_fixture(self):
-        _root, entry = self.repository("child")
-        entry["paths"] = [{"path": "source.txt", "stage": "worktree"}]
-        self.parent(["child"])
-        selection = copy.deepcopy(self.selection)
-        for selected in selection["repositories"]:
-            target = self.workspace if selected["root"] == "." else self.workspace / selected["root"]
-            feature = self.base / ("feature-" + selected["label"])
-            branch = "feature/" + selected["label"]
-            self.command(target, "worktree", "add", "--quiet", "-b", branch, str(feature))
-            selected["source"] = {
-                "path": str(feature),
-                "branch": branch,
-                "head": self.command(feature, "rev-parse", "HEAD"),
-            }
-        feature = Path(selection["repositories"][0]["source"]["path"])
-        (feature / "source.txt").write_text("integrated source\n", encoding="utf-8", newline="\n")
-        self.command(feature, "add", "--", "source.txt")
-        self.command(feature, "commit", "--quiet", "-m", "Reviewed feature")
-        selection["repositories"][0]["source"]["head"] = self.command(feature, "rev-parse", "HEAD")
-        policy_path = self.base / "integration-policy.json"
-        policy_path.write_text(json.dumps(self.policy()), encoding="utf-8")
-        return delivery.Integration(self.workspace, selection, self.git, self.policy(), policy_path)
-
-    def test_integration_advances_canonical_child_and_parent_without_pushing_or_locking(self):
-        integration = self.integration_fixture()
-        original_call = self.git.call
-        observed = []
-        remote_heads = {
-            repository.label: self.git.remote_head(repository) for repository in integration.repositories
-        }
-
-        def local_call(root, *arguments, **keywords):
-            if arguments[0] in {"commit", "merge", "update-index"}:
-                self.assertTrue(integration.control_path().is_file())
-                observed.append(arguments[0])
-            self.assertNotEqual("push", arguments[0])
-            return original_call(root, *arguments, **keywords)
-
-        with patch.object(self.git, "call", side_effect=local_call):
-            result = integration.integrate()
-        self.assertEqual("locally-integrated", result["status"])
-        self.assertFalse(result["pushed"])
-        self.assertIn("update-index", observed)
-        self.assertIn("commit", observed)
-        self.assertEqual(
-            "integrated source", self.command(self.workspace / "child", "show", "HEAD:source.txt")
-        )
-        self.assertEqual(
-            self.command(self.workspace / "child", "rev-parse", "HEAD"),
-            self.command(self.workspace, "rev-parse", "HEAD:child"),
-        )
-        self.assertEqual(
-            remote_heads,
-            {repository.label: self.git.remote_head(repository) for repository in integration.repositories},
-        )
-        self.assertFalse(integration.control_path().exists())
-        self.assertFalse(integration.control_path().with_suffix(".owners.json").exists())
-        for repository in integration.repositories:
-            common = delivery.git_identity(self.git, repository.root)
-            self.assertFalse((common / "git-workspace-delivery.lock").exists())
-            self.assertFalse((common / "git-workspace-legacy-owner.json").exists())
-
-    def test_integration_refuses_stale_or_unapproved_feature_before_any_canonical_mutation(self):
-        integration = self.integration_fixture()
-        malformed = copy.deepcopy(integration.selection)
-        del malformed["repositories"][0]["label"]
-        with self.assertRaisesRegex(delivery.DeliveryError, "valid repository label"):
-            delivery.Integration(
-                self.workspace, malformed, self.git, integration.policy, integration.policy_path
-            )
-        child = integration.repositories[0]
-        original = self.command(child.root, "rev-parse", "HEAD")
-        unselected = child.root / "unselected.txt"
-        unselected.write_text("canonical edit\n", encoding="utf-8")
-        with self.assertRaisesRegex(delivery.DeliveryError, "Canonical target has unrelated"):
-            integration.integrate()
-        self.assertEqual("canonical edit\n", unselected.read_text(encoding="utf-8"))
-        self.assertEqual(original, self.command(child.root, "rev-parse", "HEAD"))
-        self.assertFalse(integration.control_path().exists())
-        unselected.unlink()
-        source = integration.source_repositories[child.label]
-        (source.root / "extra.txt").write_text("unapproved\n", encoding="utf-8")
-        self.command(source.root, "add", "--", "extra.txt")
-        self.command(source.root, "commit", "--quiet", "-m", "Unexpected advancement")
-        with self.assertRaisesRegex(delivery.DeliveryError, "HEAD drifted"):
-            integration.integrate()
-        self.assertEqual(original, self.command(child.root, "rev-parse", "HEAD"))
-        self.assertFalse(integration.control_path().exists())
-
-    def test_session_publish_overlaps_integration_without_writing_canonical_checkouts(self):
-        integration = self.integration_fixture()
-        entry = self.selection["repositories"][0]
-        source, branch, baseline = self.publish_source(entry, "publish-during-integration")
-        intended = self.publish_commit(source, "Independent publication")
-        publisher = self.publisher(
-            self.publish_selection(entry, source, branch, baseline), self.publish_policy()
-        )
-        selected = self.base / "process-integration.json"
-        selected.write_text(json.dumps(integration.selection), encoding="utf-8")
-        code = "import json,sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import git_workspace as owner\nselected=Path(sys.argv[4]);policy=Path(sys.argv[5]);route=owner.Integration(Path(sys.argv[3]),json.loads(selected.read_text()),owner.Git(Path(sys.argv[2])),json.loads(policy.read_text()),policy)\noriginal=route.verify_local\ndef held(control):\n print('verification-held',flush=True)\n sys.stdin.readline()\n original(control)\nroute.verify_local=held\nprint(json.dumps(route.integrate()),flush=True)\n"
-        process = subprocess.Popen(
-            [
-                sys.executable,
-                "-B",
-                "-c",
-                code,
-                str(Path(delivery.__file__).parent),
-                str(self.executable),
-                str(self.workspace),
-                str(selected),
-                str(integration.policy_path),
-            ],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            shell=False,
-        )
-        try:
-            self.assertEqual("verification-held\n", process.stdout.readline())
-            self.assertEqual(
-                self.command(self.workspace / "child", "rev-parse", "HEAD"),
-                self.command(self.workspace, "rev-parse", "HEAD:child"),
-            )
-            before = integration.control_path().read_bytes()
-            heads = {
-                repository.label: self.command(repository.root, "rev-parse", "HEAD")
-                for repository in integration.repositories
-            }
-            with self.assertRaisesRegex(delivery.DeliveryError, "unfinished integration in this checkout"):
-                self.route().apply()
-            self.assertEqual("session-published", publisher.publish()["status"])
-            self.assertEqual(intended, publisher.remote_head(publisher.repository))
-            self.assertEqual(before, integration.control_path().read_bytes())
-            self.assertEqual(
-                heads,
-                {
-                    repository.label: self.command(repository.root, "rev-parse", "HEAD")
-                    for repository in integration.repositories
-                },
-            )
-        finally:
-            output, errors = process.communicate(input="release\n", timeout=30)
-        self.assertEqual(0, process.returncode, errors)
-        self.assertEqual("locally-integrated", json.loads(output)["status"])
-
-    def test_integration_commit_hook_source_change_stops_before_canonical_parent_update(self):
-        integration = self.integration_fixture()
-        original_call = self.git.call
-        parent_before = self.command(self.workspace, "rev-parse", "HEAD")
-        parent_source = integration.source_repositories["parent"]
-
-        def hook_changes(root, *arguments, **keywords):
-            result = original_call(root, *arguments, **keywords)
-            if arguments[0] == "commit" and root == parent_source.root:
-                (root / "parent.txt").write_text("hook changed source\n", encoding="utf-8")
-            return result
-
-        with (
-            patch.object(self.git, "call", side_effect=hook_changes),
-            self.assertRaisesRegex(delivery.DeliveryError, "Source/hook changed"),
-        ):
-            integration.integrate()
-        self.assertEqual(parent_before, self.command(self.workspace, "rev-parse", "HEAD"))
-        self.assertEqual("commit-attempted", integration.local_control()["repositories"]["parent"]["phase"])
-        self.assertEqual(
-            "hook changed source\n", (parent_source.root / "parent.txt").read_text(encoding="utf-8")
-        )
-
-    def test_integration_preserves_original_intent_after_lost_merge_ack(self):
-        integration = self.integration_fixture()
-        original_call = self.git.call
-        interrupted = False
-
-        def lose_ack(root, *arguments, **keywords):
-            nonlocal interrupted
-            result = original_call(root, *arguments, **keywords)
-            if arguments[0] == "merge" and not interrupted:
-                interrupted = True
-                raise delivery.DeliveryError("lost local merge acknowledgement")
-            return result
-
-        with (
-            patch.object(self.git, "call", side_effect=lose_ack),
-            self.assertRaisesRegex(delivery.DeliveryError, "lost local merge"),
-        ):
-            integration.integrate()
-        self.assertTrue(integration.control_path().exists())
-        with self.assertRaisesRegex(delivery.DeliveryError, "explicitly continue"):
-            integration.integrate()
-        self.assertEqual("locally-integrated", integration.integrate(continue_operation=True)["status"])
-
     def test_delivery_does_not_claim_a_pending_linked_worktree_operation(self):
         root, entry = self.repository("child")
         feature = self.base / "pending-feature"
@@ -652,6 +449,30 @@ class GitWorkspaceTest(unittest.TestCase):
         common = delivery.git_identity(self.git, root)
         self.assertFalse((common / "git-workspace-delivery.lock").exists())
         self.assertFalse((common / "git-workspace-legacy-owner.json").exists())
+
+    def test_withdrawn_checkout_commands_refuse_before_invoking_git(self):
+        for operation in ("integrate", "inspect-integration"):
+            with (
+                self.subTest(operation=operation),
+                redirect_stderr(StringIO()) as errors,
+                patch.object(delivery, "Git") as git,
+                self.assertRaises(SystemExit) as stopped,
+            ):
+                delivery.main([operation, "--workspace", str(self.workspace), "--git", str(self.executable)])
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("invalid choice", errors.getvalue())
+            git.assert_not_called()
+
+    def test_delivery_preserves_a_retained_checkout_operation_in_the_same_checkout(self):
+        root, entry = self.repository("child")
+        route = self.route()
+        original = route.control_path().with_name(delivery.INTEGRATION_CONTROL)
+        original.write_text('{"original":true}\n', encoding="utf-8")
+        with self.assertRaisesRegex(delivery.DeliveryError, "original tooling"):
+            route.apply()
+        self.assertEqual({"original": True}, delivery.read_document(original))
+        self.assertFalse(route.control_path().exists())
+        self.assertEqual(self.command(root, "ls-remote", "--refs", "origin"), f"{entry['head']}\trefs/heads/main")
 
     def test_policy_captures_current_paths_and_explicit_whole_staging_without_a_selection_file(self):
         root, entry = self.repository("child")
