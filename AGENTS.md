@@ -48,9 +48,9 @@ keep their exclusions. Follow local Git configuration/file exceptions and inspec
 
 One agent owns each session and its registered linked worktrees. Ordinary AI source,
 documentation and configuration edits require those worktrees and a unique feature branch per
-edited repository. Canonical writes require explicit approval for the selected scope and one
-approved writer per affected checkout. Read-only research
-needs no worktree; editing-only work needs no SDK or runtime bootstrap. Consumer-owned session
+edited repository. In an RGM workspace, use selected session worktrees for all repository access,
+including detached worktrees for read-only needs. Do not inspect or run files in top-level
+checkouts. Editing-only work needs no SDK or runtime bootstrap. Consumer-owned session
 routes select related repository sets and own their mutable included-build/output resources.
 When the caller has granted standing create-only session setup approval, automatically create
 the needed local feature branches and registered worktrees within its approved layout without

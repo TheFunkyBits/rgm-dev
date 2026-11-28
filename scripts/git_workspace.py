@@ -1327,8 +1327,9 @@ def policy_command(arguments, git):
 class SessionPublish:
     endpoint = "rgm-session-publish"
 
-    def __init__(self, workspace, source, label, selection, git, policy_path):
+    def __init__(self, workspace, source, label, selection, git, policy_path, *, store_root=None):
         self.root = canonical(workspace, directory=True)
+        self.store_root = canonical(store_root, directory=True) if store_root is not None else None
         self.git = git
         self.selection = selection
         self.policy_path = policy_path
@@ -1353,6 +1354,14 @@ class SessionPublish:
             "Repository is not enabled for session publish",
         )
         specification = self.specifications[label]
+        if self.store_root is not None:
+            relative = portable(specification["root"])
+            require(
+                "/" not in relative and source == self.policy_root(specification)
+                and not policy_path.is_relative_to(self.root)
+                and not policy_path.is_relative_to(self.store_root / relative),
+                "Scoped publish requires a selected sibling worktree and external policy",
+            )
         require(
             type(selection) is dict
             and set(selection)
@@ -1392,11 +1401,13 @@ class SessionPublish:
         )
         self.branch = selection["branch"]
         self.before = selection["remoteBefore"]
-        self.target = self.policy_root(specification)
+        self.target = (self.store_root / specification["root"] if self.store_root is not None
+                       else self.policy_root(specification))
         self.repository = self.destination(
             specification, canonical(source, directory=True), selection["head"]
         )
-        self.common = git_identity(git, self.target)
+        self.common = (canonical(self.target / ".git", directory=True) if self.store_root is not None
+                       else git_identity(git, self.target))
         self.administration = self.source_identity()
         self.control = self.administration / SESSION_CONTROL
         self.intent = {
@@ -1419,8 +1430,9 @@ class SessionPublish:
             )
         if self.manifest:
             require(
-                self.target == operation_root(self.root, self.policy["repositories"])
-                and policy_path.is_relative_to(self.target)
+                (self.repository.root if self.store_root is not None else self.target)
+                == operation_root(self.root, self.policy["repositories"])
+                and (self.store_root is not None or policy_path.is_relative_to(self.target))
                 and all(
                     child in self.specifications and "/" not in self.specifications[child]["root"]
                     and self.specifications[child]["root"] != "."
@@ -1447,9 +1459,11 @@ class SessionPublish:
         self.protected = self.protected_paths(specification["root"])
 
     def policy_root(self, specification):
-        path = canonical(self.root / specification["root"], directory=True)
+        path = self.root / specification["root"]
+        if self.store_root is not None:
+            require(path.is_dir(), f"Add the registered {specification['label']} worktree to the selected workspace")
         require(path.is_relative_to(self.root), "Registered repository escapes the policy workspace")
-        return path
+        return canonical(path, directory=True)
 
     def destination(self, specification, root, head=""):
         branch = specification["branch"]
@@ -1586,7 +1600,16 @@ class SessionPublish:
         for path, pin in self.pins.items():
             child = self.specifications[path if self.manifest else self.gitlinks[path]]
             repository = self.destination(child, self.policy_root(child))
-            git_identity(self.git, repository.root)
+            common = git_identity(self.git, repository.root)
+            if self.store_root is not None:
+                relative = portable(child["root"])
+                require(
+                    "/" not in relative
+                    and common == canonical(self.store_root / relative / ".git", directory=True)
+                    and canonical(Path(self.git.text(repository.root, "rev-parse", "--absolute-git-dir")),
+                                  directory=True).parent == common / "worktrees",
+                    "Pin evidence requires the selected registered sibling worktree",
+                )
             tip = self.remote_head(repository)
             if tip != pin:
                 self.git.call(repository.root, "merge-base", "--is-ancestor", pin, tip)
@@ -1692,7 +1715,10 @@ def session_publish_command(arguments, git):
         "Choose read-only review/inspection or explicitly confirm the original publish action",
     )
     root = canonical(arguments.workspace, directory=True)
-    require(not arguments.selection.is_relative_to(root), "Selection must remain outside the workspace")
+    require(
+        not arguments.selection.is_relative_to(arguments.store_root or root),
+        "Selection must remain outside the workspace",
+    )
     require(
         arguments.close_drift is None or REVISION.fullmatch(arguments.close_drift),
         "Observed drift is invalid",
@@ -1704,6 +1730,7 @@ def session_publish_command(arguments, git):
         read_document(arguments.selection),
         git,
         arguments.policy,
+        store_root=arguments.store_root,
     )
     if arguments.inspect_session:
         return route.inspect()
@@ -1728,6 +1755,7 @@ def main(arguments=None):
     parser.add_argument("--continue", dest="continue_operation", action="store_true")
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--source-worktree", type=Path)
+    parser.add_argument("--store-root", type=Path)
     parser.add_argument("--repository")
     parser.add_argument("--inspect-session", action="store_true")
     parser.add_argument("--close-drift")
@@ -1740,6 +1768,7 @@ def main(arguments=None):
         require(
             not (
                 arguments.source_worktree
+                or arguments.store_root
                 or arguments.repository
                 or arguments.inspect_session
                 or arguments.close_drift

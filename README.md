@@ -151,6 +151,12 @@ Each approved SHA must be observed at
 or be locally provable as an ancestor of its registered child branch's live tip. No implicit fetch
 fills missing Git history. Select the parent independently after the child work has landed.
 
+For session-scoped callers, `--store-root <registered-root>` tells the engine to verify linked
+checkout identities against their common Git stores. In this mode `--workspace` is the selected
+session workspace, with the source and any changed-pin repositories at their policy-named sibling
+paths. Supply the trusted policy outside the worktrees. Git commands run from the selected
+worktrees, not the checkouts at the store root.
+
 The actual push uses a command-scoped endpoint without a tracking refspec, ordinary fast-forward
 rules and normal hooks. It never advances canonical local branches, commits or stages source, updates
 tracking refs, pushes tags/submodules, or rewrites history. Do not select protected authority changes.

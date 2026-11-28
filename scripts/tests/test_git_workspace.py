@@ -213,6 +213,38 @@ class GitWorkspaceTest(unittest.TestCase):
         self.assertEqual(self.publisher(selected, path).publish()["status"], "session-published")
         self.assertEqual(self.command(parent, "rev-parse", "HEAD"), baseline)
 
+    def test_scoped_publish_uses_selected_sibling_for_changed_pins(self):
+        child, child_entry, owner, owner_entry, _, document = self.manifest_workspace()
+        pin = self.publish_commit(child, "Reviewed child pin")
+        workspace = self.base / "selected"
+        workspace.mkdir()
+        source = workspace / owner.name
+        baseline = owner_entry["head"]
+        branch = "session/exact"
+        self.command(owner, "worktree", "add", "--quiet", "-b", branch, str(source), baseline)
+        self.publish_commit(source, json.dumps({"version": 1, "pins": {"child": pin}}), "pins.json")
+        approval = self.publish_selection(owner_entry, source, branch, baseline, pins={"child": pin})
+        policy = self.base / "trusted-policy.json"
+        policy.write_text(json.dumps(document), encoding="utf-8")
+
+        def publisher():
+            return delivery.SessionPublish(
+                workspace, source, owner_entry["label"], approval, self.git, policy, store_root=self.workspace,
+            )
+
+        with self.assertRaisesRegex(delivery.DeliveryError, "Add the registered child worktree"):
+            publisher().preview()
+        dependency = workspace / "child"
+        self.command(child, "worktree", "add", "--quiet", "--detach", str(dependency), child_entry["head"])
+        with self.assertRaisesRegex(delivery.DeliveryError, "merge-base failed"):
+            publisher().preview()
+        self.command(child, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+        with patch.object(self.git, "call", wraps=self.git.call) as calls:
+            result = publisher().publish()
+        self.assertEqual(result["remoteHead"], approval["head"])
+        self.assertEqual({call.args[0] for call in calls.call_args_list}, {source, dependency})
+        self.assertEqual(self.command(owner, "rev-parse", "HEAD"), baseline)
+
     def test_publishes_exact_session_commit_without_touching_canonical_or_session_source(self):
         root, entry = self.repository("child")
         other, _ = self.repository("other")
