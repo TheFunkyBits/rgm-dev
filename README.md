@@ -154,7 +154,7 @@ fills missing Git history. Select the parent independently after the child work 
 For session-scoped callers, `--store-root <registered-root>` tells the engine to verify linked
 checkout identities against their common Git stores. In this mode `--workspace` is the selected
 session workspace, with the source and any changed-pin repositories at their policy-named sibling
-paths. Supply the trusted policy outside the worktrees. Git commands run from the selected
+paths. Supply the trusted policy outside the selected source workspace. Git commands run from the selected
 worktrees, not the checkouts at the store root.
 
 The actual push uses a command-scoped endpoint without a tracking refspec, ordinary fast-forward
