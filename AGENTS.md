@@ -1,8 +1,9 @@
 # RGM Developer Tooling Agent Guidance
 
-When working in a selected RGM workspace, read `..\main\AGENTS.md` relative to this repository's root before starting.
-Read [README.md](README.md) before CLI/check/delivery work and
-[gradle-plugins/README.md](gradle-plugins/README.md) before JVM plugin work. Links do not load instructions.
+In a selected RGM workspace, explicitly read its `../main/AGENTS.md` before work. Standalone
+developer tooling does not require that workspace. Read [README.md](README.md) before CLI,
+check or delivery work and [the Gradle plugin guide](gradle-plugins/README.md) for JVM plugin work.
+Links do not load instructions.
 
 ## Ownership
 
@@ -22,14 +23,12 @@ coordinates, not framebuffer images. No vault-capable public runners or unapprov
 
 ## Execution
 
-Use Python 3.11+ standard-library orchestration and JDK 17 with the owning checked-in wrapper.
-On Windows invoke `org.gradle.wrapper.GradleWrapperMain` directly, never batch commands in persistent
-terminals. Validate executable paths and pass argument arrays without shell interpretation. Run
-one-shots synchronously without timeout and track background work through exit. Serialize Gradle
-unless an explicitly adopted consumer-owned session route protects independent mutable build roots;
-sharing this source as an included build also shares its outputs. Initial concurrency needs an
-approved scoped qualification. No polling, interactive elevation, tool acquisition, or host installation
-during checks. Keep commands on one physical line and complex PowerShell in temporary scripts.
+Use Python 3.11+ stdlib and JDK 17 with the [owning wrapper](README.md#jdk-and-wrapper). On Windows
+invoke the wrapper main directly, not batch commands in persistent terminals. Validate executables;
+use argument arrays, synchronous one-shots without timeout and tracked background exits. No polling,
+interactive elevation or acquisition during checks. Serialize Gradle unless an adopted consumer
+route owns independent roots; sharing an included build shares its outputs. Initial overlap requires
+scoped qualification approval. Keep commands on one line and put complex shell work in a script.
 
 ## Tool Contracts
 
@@ -46,50 +45,30 @@ keep their exclusions. Follow local Git configuration/file exceptions and inspec
 
 ## Editing Worktrees
 
-One agent owns each session and its registered linked worktrees. Ordinary AI source,
-documentation and configuration edits require those worktrees and a unique feature branch per
-edited repository. In an RGM workspace, use selected session worktrees for all repository access,
-including detached worktrees for read-only needs. The shared bootstrap and tool verifier documented
-by `rgm-main` are the only top-level exception. Editing-only work needs no SDK or runtime bootstrap. Consumer-owned session
-routes select related repository sets and own their mutable included-build/output resources.
-When the caller has granted standing create-only session setup approval, automatically create
-the needed local feature branches and registered worktrees within its approved layout without
-asking again. Validate repository/base identity and confined vacant destinations; choose fresh
-names on collision. This includes necessary local registration metadata, not other Git actions
-or runtime setup. Retain shared-resource leases, original custody and separate cleanup/delivery approvals;
-worktrees are not a sandbox or permission to overwrite another owner.
+AI edits require an owned, registered linked worktree and a unique feature branch. Validate the
+repository, base and vacant destination; never overwrite another owner. In RGM, use only selected
+worktrees and follow its create-only setup rule without re-prompting for covered actions.
+Editing alone needs no SDK. Consumer run routes own their mutable included builds and outputs.
 
 ## Verification Timing
 
-Finish all authorized edits across affected repositories before any build/test, including configuration,
-compile-only, filtered, or smoke checks; do not split/relabel work to bypass this. During editing use
-reads, source analysis, editor diagnostics, and normal diff review. Then run the smallest required
-checks and reuse valid unaffected evidence. Retain failures, finish corrective edits, and rerun only
-invalidated checks and dependency gates. Guidance-only work uses content/link/diff review; test-only
-requests with no planned edits may run directly. Required checks are not waived. Disclose an unavoidable
-higher-priority early gate's exact conflict and why read-only/editor diagnostics cannot satisfy it.
+Finish all authorized edits before any build/test, including filtered, compile-only, configuration
+or smoke checks. Then run the smallest required checks; guidance-only work uses content/link/diff review.
+See [Hosted Checks](README.md#hosted-checks) before claiming cross-host qualification.
 
 ## Verification And Change Scope
 
-For executable-contract changes, start with focused positive/negative synthetic tests. Claim actual
-Windows/Linux passes only after observation; keep unrun/failed/waived/passed outcomes distinct.
-Do not run broad builds/benchmarks/live operations for reassurance. The latest request controls scope;
-implementation includes directly necessary code/tests/docs, but guidance/comment-only work stays in
-those artifacts. Ask before crossing repositories or expanding scope. Preserve current consumers,
-safeguards, useful facts, and user edits; remove directly superseded material/references, not unrelated
-retirement hunts. Use Git history rather than tombstones, archives, or preservation receipts.
+Use focused positive/negative synthetic tests for executable changes. Keep unrun, failed, waived
+and passed outcomes distinct. Stay within the requested repositories and artifacts; repair connected
+references and preserve current consumers, safeguards, user edits and original custody. Use Git
+history, not new archives or receipts, for superseded material.
 
 ## Git Source Delivery
 
-Read [Git Workspace Delivery](README.md#git-workspace-delivery) before delivery work. Keep topology,
-destinations, eligibility, and authority private and caller-owned; no project discovery or release
-actions. Preserve reviewed-selection/all-current semantics, protected-authority selection, all-target
-preflight, child-before-parent ordering, and original captured scope. Do not add manual-selection,
-separate dry-run, or post-success-inspection gates to the routine route. Dry-run/inspect are read-only
-and never fetch; uncertain pushes stop for inspection and explicit continuation, not regenerated
-scope, force/reset, blind replay, or history rewriting. Private controls retain their owning lifecycle.
-Do not introduce a shared or per-session Git lock. Keep Git's native protections and use exact
-operation records for recovery, not to reserve unrelated worktrees.
+Read [Git Workspace Delivery](README.md#git-workspace-delivery) before delivery work. Preserve its
+reviewed-selection/all-current semantics and refusal/recovery rules. Eligibility, topology and
+authority are caller-owned, not project discovery or release actions. Keep Git's native protections;
+no extra shared or per-session Git lock. Dry-run and inspect never fetch or authorize a push.
 
 Repository/Git/registration/CI changes, publication, signing, upload, device mutation, promotion, and
 destructive/external cleanup need their applicable distinct approvals; verification grants none.

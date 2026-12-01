@@ -5,10 +5,18 @@ retain their configuration and invoke CLI tools or the included Gradle plugin. R
 private operator and release contracts retain their
 owners; this repository is not an app snapshot-tag member.
 
+| To do this | Start here |
+| --- | --- |
+| Change developer tooling | [Repository agent guide](AGENTS.md) |
+| Format or scan another checkout | [Style and EOF](#style-and-eof), [Repository Hygiene](#repository-hygiene) |
+| Select Java or use the included build | [JDK and Wrapper](#jdk-and-wrapper), [Gradle Convention](#gradle-convention) |
+| Deliver approved source or inspect an interrupted push | [Git Workspace Delivery](#git-workspace-delivery) |
+| Pin or qualify hosted checks | [Hosted Checks](#hosted-checks) |
+
 ## Style And EOF
 
-Use Python 3.11+. Provision the pinned dev-only cache explicitly on first use, then pass the
-actual target Git root independently of this checkout:
+Use [the selected Python 3.11+](#host-command-bindings). Provision the pinned dev-only cache
+explicitly on first use, then pass the actual target Git root independently of this checkout:
 
 ```text
 python -B scripts/style_setup.py --tool-root <absolute-tool-cache>
@@ -22,7 +30,8 @@ formatter configurations. Check is offline and source-read-only. Apply stages co
 refuses concurrent edits/unresolved transactions and journals rollback. Retention exclusions,
 encoding/BOM, LF/CRLF and significant whitespace are preserved; eligible text has one final
 logical newline. Kotlin needs JDK 17 and ktfmt; ktlint is not used. Detekt stays with consumers.
-`RGM_STYLE_TOOLS` selects the cache. Do not reinstall a qualified cache merely for freshness.
+`RGM_STYLE_TOOLS` selects the cache. Reuse an already qualified cache. Inspect unresolved
+transactions; never delete a journal to force replay.
 
 ## Repository Hygiene
 
@@ -48,6 +57,41 @@ requires `--java`; an invalid configured Java home never falls back. Executables
 `--executable NAME=PATH` or `--path-executable NAME`. The fixed Java identity probe requires JDK 17.
 Only a successful versioned JSON result is accepted. No Gradle task, installation, device or
 vault discovery occurs; callers construct and execute their own argument arrays.
+
+### Host command bindings
+
+In shared examples, `python` means the selected Python 3.11+ executable (`python3` if that is
+the installed name), and `java` means the selected JDK 17 executable. Follow the owning
+procedure's lookup mode; an example does not permit PATH fallback. Use native absolute paths
+where required. Replace angle-bracket placeholders before running, and quote each whole
+argument that contains spaces, including a `-Pname=value` argument.
+
+From the owning checkout, use its checked-in wrapper JAR. Replace the sample paths with the
+selected paths, and replace `--version` with the owner's task and flags. The `RGM_DEV_ROOT` setting applies only
+to consuming builds and must point to the selected developer checkout. For no-acquisition work,
+use an already provisioned wrapper distribution and dependencies.
+
+**Windows (PowerShell)**
+
+```powershell
+$env:JAVA_HOME = 'C:\Tool Cache\jdk-17'
+$env:RGM_DEV_ROOT = 'C:\RGM Work\dev'
+$java = Join-Path $env:JAVA_HOME 'bin\java.exe'
+$wrapper = Join-Path $PWD 'gradle\wrapper\gradle-wrapper.jar'
+& $java -classpath $wrapper org.gradle.wrapper.GradleWrapperMain --version
+```
+
+Invoke the selected Java executable directly, not the batch wrapper in a persistent terminal.
+
+**Linux (POSIX shell)**
+
+```sh
+export JAVA_HOME='/opt/Tool Cache/jdk-17'
+export RGM_DEV_ROOT='/srv/RGM Work/dev'
+java="$JAVA_HOME/bin/java"
+wrapper="$PWD/gradle/wrapper/gradle-wrapper.jar"
+"$java" -classpath "$wrapper" org.gradle.wrapper.GradleWrapperMain --version
+```
 
 ## Gradle Convention
 

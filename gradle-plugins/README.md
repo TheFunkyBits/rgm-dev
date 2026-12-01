@@ -5,8 +5,11 @@ sets Java toolchain/source/target 17 and configures every `Test` task for JUnit 
 tasks registered later. Consumers own plugin application, Kotlin versions, dependencies, logging,
 forks and task selection. No consumer version catalogue or private checkout is required.
 
-Build with JDK 17 and the checked-in Gradle 8.11.1 wrapper. On Windows, invoke the wrapper main
-with Java rather than a batch launcher. Tests use Gradle TestKit and public synthetic fixtures.
+Build with JDK 17 and the checked-in Gradle 8.11.1 wrapper. Use the
+[Windows/Linux bindings](../README.md#host-command-bindings) with this build's wrapper JAR.
+From the developer repository root, use `gradle-plugins/gradle/wrapper/gradle-wrapper.jar` and
+the Gradle arguments `-p gradle-plugins test --no-daemon --console=plain`. Tests use Gradle TestKit
+and public synthetic fixtures.
 Gradle resolves Kotlin DSL and JUnit dependencies from the public Gradle Plugin Portal/Maven Central.
 
 Consuming settings require an absolute `RGM_DEV_ROOT` pointing to the developer checkout, then
