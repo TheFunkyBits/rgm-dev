@@ -3,7 +3,6 @@
 In a selected RGM workspace, explicitly read its `../main/AGENTS.md` before work. Standalone
 developer tooling does not require that workspace. Read [README.md](README.md) before CLI,
 check or delivery work and [the Gradle plugin guide](gradle-plugins/README.md) for JVM plugin work.
-Links do not load instructions.
 
 ## Ownership
 
@@ -59,9 +58,9 @@ See [Hosted Checks](README.md#hosted-checks) before claiming cross-host qualific
 ## Verification And Change Scope
 
 Use focused positive/negative synthetic tests for executable changes. Keep unrun, failed, waived
-and passed outcomes distinct. Stay within the requested repositories and artifacts; repair connected
-references and preserve current consumers, safeguards, user edits and original custody. Use Git
-history, not new archives or receipts, for superseded material.
+and passed outcomes distinct. Repair connected references and preserve current consumers,
+safeguards, user edits and original custody. Use Git history, not new archives or receipts, for
+superseded material.
 
 ## Git Source Delivery
 
