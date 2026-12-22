@@ -11,7 +11,7 @@ owners; this repository is not an app snapshot-tag member.
 | Format or scan another checkout | [Style and EOF](#style-and-eof), [Repository Hygiene](#repository-hygiene) |
 | Select Java or use the included build | [JDK and Wrapper](#jdk-and-wrapper), [Gradle Convention](#gradle-convention) |
 | Deliver approved source or inspect an interrupted push | [Git Workspace Delivery](#git-workspace-delivery) |
-| Pin or qualify hosted checks | [Hosted Checks](#hosted-checks) |
+| Verify developer tooling | [Local Verification](#local-verification) |
 
 ## Style And EOF
 
@@ -30,6 +30,7 @@ formatter configurations. Check is offline and source-read-only. Apply stages co
 refuses concurrent edits/unresolved transactions and journals rollback. Retention exclusions,
 encoding/BOM, LF/CRLF and significant whitespace are preserved; eligible text has one final
 logical newline. Kotlin needs JDK 17 and ktfmt; ktlint is not used. Detekt stays with consumers.
+Run `check` and `apply` only immediately before an authorized push.
 `RGM_STYLE_TOOLS` selects the cache. Reuse an already qualified cache. Inspect unresolved
 transactions; never delete a journal to force replay.
 
@@ -174,7 +175,7 @@ captured source/index state are retained; controls without sufficient captured s
 for any remaining commit creation. An already-observed original push is accepted without replay.
 Completion removes this operation's
 control, not independent records, tags or history. JSON outcomes go to stdout; sanitized failures
-go to stderr. Hooks and push-triggered source CI retain their owning behavior and approvals.
+go to stderr. Native Git hooks retain their owning behavior and approvals.
 
 ### Direct Session Publish
 
@@ -227,23 +228,23 @@ delivery. Do not rewrite or delete an earlier operation to make the new route st
 Focused tests: `python -B -m unittest discover -s scripts/tests -p test_git_workspace.py`.
 They use only synthetic worktrees and local bare remotes; host qualification requires actual execution.
 
-## Hosted Checks
+## Local Verification
+
+Follow [verification timing](AGENTS.md#verification-timing). From this checkout, select the
+relevant Python suites (or `python -B -m unittest discover -s scripts/tests` when needed). Use the
+[local style commands](#style-and-eof) for source style and the checked-in wrapper under
+`gradle-plugins` with `-p gradle-plugins test` for affected JDK 17/JUnit or TestKit behavior. A run
+qualifies only the host and inputs actually exercised. Do not run these commands or acquire
+tools on a validation path during development.
+
+### Reusable style action
 
 [actions/style/action.yml](actions/style/action.yml) accepts only `target-root`, `tool-cache`,
 target-relative `smoke-root` and strict `kotlin` (`true`/`false`). It derives its owner root from
 the action path, validates distinct confined roots, explicitly provisions tools, runs target
 `test_style_routing.py` smokes and performs a complete read-only check. No apply/upload step exists.
-
-Consumer jobs own events, permissions, environments, timeouts and matrices. They must separately
-check out target at `target/` and public dev at `rgm-dev/`, select one reviewed full SHA through
-`RGM_DEV_REVISION`, disable persisted checkout credentials and use `./rgm-dev/actions/style`.
-No moving ref, private checkout, private token, or `pull_request_target` is needed.
-
-Repository creation, commits/pushes, CI ref configuration and workspace registration require their
-applicable approvals. Owner CI is configured for generic Python and Gradle TestKit contracts on
-Windows and Linux; configured jobs and published source are not evidence of a hosted pass.
-Hosted qualification has not been executed for this rollout. Consumer pins select reviewed source,
-not test results or artifact authenticity.
+This public interface does not trigger a workflow. RGM does not use it to run GitHub CI or
+push-triggered checks. Consumers own their separately checked out target and pinned dev revision.
 
 See [AGENTS.md](AGENTS.md) for ownership and verification boundaries and [NOTICE.md](NOTICE.md)
 for compatible source licensing. Tests use only generic public/synthetic inputs.

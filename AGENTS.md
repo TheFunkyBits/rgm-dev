@@ -6,7 +6,7 @@ check or delivery work and [the Gradle plugin guide](gradle-plugins/README.md) f
 
 ## Ownership
 
-Own generic developer CLIs, hosted style glue, and the JVM17/JUnit convention plugin.
+Own generic developer CLIs, the reusable style action, and the JVM17/JUnit convention plugin.
 Consumers own target style/hygiene policies, dependencies, runtime, Profile/content, native/Core,
 release, private authoring, device, and retention contracts. Use explicit CLI/plugin boundaries,
 not copied engines or cross-repository imported utilities. Keep implementations and synthetic tests here.
@@ -40,7 +40,8 @@ edits and unresolved replay. Preserve the owner's stdout/stderr interface and `/
 Keep style and hygiene policies separate. Preserve semantic values, encoding, meaningful whitespace,
 and one final logical newline on eligible text; protected originals and contractual empty markers
 keep their exclusions. Follow local Git configuration/file exceptions and inspect with `git ls-files
---eol`, `git check-attr`, and `git diff --check`, not manual conversions or raw-byte EOL/EOF gates.
+--eol` and `git check-attr`, not manual conversions or raw-byte EOL/EOF gates.
+Run `git diff --check` only immediately before an authorized push.
 
 ## Editing Worktrees
 
@@ -51,9 +52,10 @@ Editing alone needs no SDK. Consumer run routes own their mutable included build
 
 ## Verification Timing
 
-Finish all authorized edits before any build/test, including filtered, compile-only, configuration
-or smoke checks. Then run the smallest required checks; guidance-only work uses content/link/diff review.
-See [Hosted Checks](README.md#hosted-checks) before claiming cross-host qualification.
+Run the smallest required [developer tool checks](README.md#local-verification), tests, validation builds
+and formatters only immediately before an authorized push. Follow the
+[shared timing rule](../main/AGENTS.md#verification-timing) in RGM; standalone dev has the same timing.
+During development use read-only review. Do not infer cross-host qualification from a single host.
 
 ## Verification And Change Scope
 

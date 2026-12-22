@@ -103,9 +103,6 @@ class HostedStyleTest(unittest.TestCase):
             action = yaml.load(
                 (owner / "actions/style/action.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
             )
-            workflow = yaml.load(
-                (owner / ".github/workflows/check.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader
-            )
         finally:
             sys.path[:] = previous
         self.assertEqual(set(action["inputs"]), {"target-root", "tool-cache", "smoke-root", "kotlin"})
@@ -124,13 +121,6 @@ class HostedStyleTest(unittest.TestCase):
             if "uses" in step:
                 self.assertRegex(step["uses"], r"^actions/(?:setup-python|setup-java)@[0-9a-f]{40}$")
             self.assertNotIn("secrets", step)
-        self.assertEqual(workflow["permissions"], {"contents": "read"})
-        self.assertEqual(
-            workflow["jobs"]["check"]["strategy"]["matrix"]["os"], ["ubuntu-24.04", "windows-2025"]
-        )
-        self.assertNotIn("pull_request_target", workflow["on"])
-        checkout = workflow["jobs"]["check"]["steps"][0]
-        self.assertEqual(checkout["with"]["persist-credentials"], "false")
 
 
 if __name__ == "__main__":
