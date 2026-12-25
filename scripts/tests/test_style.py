@@ -357,5 +357,67 @@ class StyleTextTest(unittest.TestCase):
                 self.assertEqual(repeated["changed"], 0)
 
 
+class KotlinFormattingTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / ".editorconfig").touch()
+        (self.root / f"ktfmt-{style.VERSIONS['ktfmt']}-with-dependencies.jar").touch()
+        self.enterContext(patch.object(shutil, "which", return_value="java"))
+        self.batches = []
+
+    def format(self, names, outputs=()):
+        for name in names:
+            (self.root / name).write_bytes(b"original\r\n")
+        responses = iter(outputs)
+
+        def transport(command, *, cwd):
+            if command[1] == "-version":
+                return style.subprocess.CompletedProcess(command, 0, b"", b'version "17.0.1"')
+            paths = [Path(arg) for arg in command[command.index("--do-not-remove-unused-imports") + 1 :]]
+            self.batches.append([path.name for path in paths])
+            response = next(responses, b"original\r\n")
+            if response is None:
+                return style.subprocess.CompletedProcess(command, 1, b"", b"formatter error")
+            for path in paths:
+                self.assertEqual(path.parent, cwd)
+                path.write_bytes(response)
+            return style.subprocess.CompletedProcess(command, 0, b"", b"")
+
+        with patch.object(style, "run_process", side_effect=transport):
+            return style.format_kotlin(self.root, [{"path": name} for name in names], self.root)
+
+    def test_multiple_batches_repeat_in_order_and_return_the_last_verified_read(self):
+        names = [f"{index:03}-{'k' * 96}.kt" for index in range(160)]
+        reads = []
+        read_bytes = Path.read_bytes
+
+        def counted(path):
+            if path.suffix == ".kt" and path.parent != self.root:
+                reads.append(path.name)
+            return read_bytes(path)
+
+        with patch.object(Path, "read_bytes", counted):
+            result = self.format(names)
+        first = self.batches[: len(self.batches) // 2]
+        self.assertGreater(len(first), 1)
+        self.assertEqual([name for batch in first for name in batch], names)
+        self.assertEqual(self.batches, first * 2)
+        self.assertEqual(reads, names * 2)
+        self.assertEqual(result, dict.fromkeys(names, "original\r\n"))
+
+    def test_last_allowed_pass_can_converge_without_touching_source(self):
+        result = self.format(["sample.kt"], [b"a\r\n", b"b\r\n", b"c\r\n", b"c\r\n"])
+        self.assertEqual(result, {"sample.kt": "c\r\n"})
+        self.assertEqual((self.root / "sample.kt").read_bytes(), b"original\r\n")
+
+    def test_nonconvergence_and_formatter_errors_stop_before_apply(self):
+        with self.assertRaisesRegex(ValueError, "did not converge"):
+            self.format(["sample.kt"], [b"a", b"b", b"c", b"d"])
+        self.assertEqual(len(self.batches), 4)
+        with self.assertRaisesRegex(RuntimeError, "formatter error"):
+            self.format(["sample.kt"], [b"a", None])
+        self.assertEqual((self.root / "sample.kt").read_bytes(), b"original\r\n")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -489,7 +489,8 @@ def format_kotlin(root: Path, entries: list[dict], tools: Path) -> dict[str, str
     with tempfile.TemporaryDirectory(prefix="kotlin-", dir=parent) as directory:
         staged = Path(directory)
         write_bytes_atomic(staged / ".editorconfig", confined_file(root, ".editorconfig").read_bytes())
-        paths = []
+        batches = []
+        batch, length = [], 0
         for item in entries:
             relative = item["path"]
             original = confined_file(root, relative)
@@ -497,7 +498,13 @@ def format_kotlin(root: Path, entries: list[dict], tools: Path) -> dict[str, str
             if not target.resolve().is_relative_to(staged):
                 raise ValueError("Kotlin target escapes staging")
             write_bytes_atomic(target, original.read_bytes())
-            paths.append(str(target))
+            path = str(target)
+            if batch and length + len(path) > 18000:
+                batches.append(batch)
+                batch, length = [], 0
+            batch.append(path)
+            length += len(path) + 3
+        batches.append(batch)
         command = [
             java,
             "-jar",
@@ -506,40 +513,26 @@ def format_kotlin(root: Path, entries: list[dict], tools: Path) -> dict[str, str
             "--enable-editorconfig",
             "--do-not-remove-unused-imports",
         ]
-        batch, length = [], 0
-        for path in paths + [""]:
-            if batch and (not path or length + len(path) > 18000):
-                result = run_process(command + batch, cwd=staged)
+
+        def format_once() -> dict[str, str]:
+            for selected in batches:
+                result = run_process(command + selected, cwd=staged)
                 if result.returncode:
                     raise RuntimeError(
                         "Kotlin formatter failed: " + result.stderr.decode("utf-8", errors="replace")
                     )
-                batch, length = [], 0
-            if path:
-                batch.append(path)
-                length += len(path) + 3
-        for convergence_attempt in range(3):
-            before = {path: Path(path).read_bytes().decode("utf-8") for path in paths}
-            batch, length = [], 0
-            for path in paths + [""]:
-                if batch and (not path or length + len(path) > 18000):
-                    result = run_process(command + batch, cwd=staged)
-                    if result.returncode:
-                        raise RuntimeError(
-                            "Kotlin formatter failed: " + result.stderr.decode("utf-8", errors="replace")
-                        )
-                    batch, length = [], 0
-                if path:
-                    batch.append(path)
-                    length += len(path) + 3
-            if all(Path(path).read_bytes().decode("utf-8") == before[path] for path in paths):
-                break
-        else:
-            raise ValueError("Kotlin formatter output did not converge in staged files")
-        return {
-            item["path"]: (staged / item["path"]).read_bytes().decode("utf-8", errors="strict")
-            for item in entries
-        }
+            return {
+                item["path"]: (staged / item["path"]).read_bytes().decode("utf-8", errors="strict")
+                for item in entries
+            }
+
+        previous = format_once()
+        for _ in range(3):
+            current = format_once()
+            if current == previous:
+                return current
+            previous = current
+        raise ValueError("Kotlin formatter output did not converge in staged files")
 
 
 def style(

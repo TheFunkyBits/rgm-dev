@@ -3,15 +3,15 @@
 Public shared developer tooling for `TheFunkyBits/rgm-dev`. Consumers
 retain their configuration and invoke CLI tools or the included Gradle plugin. Runtime,
 private operator and release contracts retain their
-owners; this repository is not an app snapshot-tag member.
+owners; this repository is not an app snapshot member.
 
-| To do this | Start here |
-| --- | --- |
-| Change developer tooling | [Repository agent guide](AGENTS.md) |
-| Format or scan another checkout | [Style and EOF](#style-and-eof), [Repository Hygiene](#repository-hygiene) |
-| Select Java or use the included build | [JDK and Wrapper](#jdk-and-wrapper), [Gradle Convention](#gradle-convention) |
-| Deliver approved source or inspect an interrupted push | [Git Workspace Delivery](#git-workspace-delivery) |
-| Verify developer tooling | [Local Verification](#local-verification) |
+| To do this                                             | Start here                                                                   |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------- |
+| Change developer tooling                               | [Repository agent guide](AGENTS.md)                                          |
+| Format or scan another checkout                        | [Style and EOF](#style-and-eof), [Repository Hygiene](#repository-hygiene)   |
+| Select Java or use the included build                  | [JDK and Wrapper](#jdk-and-wrapper), [Gradle Convention](#gradle-convention) |
+| Deliver approved source or inspect an interrupted push | [Git Workspace Delivery](#git-workspace-delivery)                            |
+| Verify developer tooling                               | [Local Verification](#local-verification)                                    |
 
 ## Style And EOF
 
@@ -29,8 +29,10 @@ The target owns `config/style.json` version 1 (`protectedPaths`, `binaryExtensio
 formatter configurations. Check is offline and source-read-only. Apply stages confined changes,
 refuses concurrent edits/unresolved transactions and journals rollback. Retention exclusions,
 encoding/BOM, LF/CRLF and significant whitespace are preserved; eligible text has one final
-logical newline. Kotlin needs JDK 17 and ktfmt; ktlint is not used. Detekt stays with consumers.
-Run `check` and `apply` only immediately before an authorized push.
+logical newline. Kotlin needs JDK 17 and ktfmt; ktlint is not used. The formatter reuses
+ordered batches until consecutive staged outputs agree, refusing nonconvergence before
+any source replacement. Detekt stays with consumers.
+Run `check` as needed. Use `apply` only when its changes are confined to authorized edits.
 `RGM_STYLE_TOOLS` selects the cache. Reuse an already qualified cache. Inspect unresolved
 transactions; never delete a journal to force replay.
 
@@ -162,8 +164,9 @@ There is no implicit fetch, pull, rebase, reset, force push, tag push or deploym
 Normal Git line-ending handling remains in force. Dry-run is read-only and cannot prove hook
 success or future remote acceptance.
 
-Reviewed apply needs explicit commit/push authorization and `--confirm`; policy apply uses
-`--confirm-all-current`. Pushes select the original commit
+One request can authorize both commit and push for the selected paths and destination.
+Reviewed apply requires `--confirm`; policy apply uses `--confirm-all-current`. These flags
+enforce the selection, not permission to expand it. Pushes select the original commit
 with a non-force branch refspec and `--no-follow-tags`. Stop on rejection, changed scope or lost
 acknowledgement; retain successful partial work and local commits. The original selection,
 commit/push intent, and captured source/index state live in `git-workspace-delivery.json`
@@ -234,8 +237,8 @@ Follow [verification timing](AGENTS.md#verification-timing). From this checkout,
 relevant Python suites (or `python -B -m unittest discover -s scripts/tests` when needed). Use the
 [local style commands](#style-and-eof) for source style and the checked-in wrapper under
 `gradle-plugins` with `-p gradle-plugins test` for affected JDK 17/JUnit or TestKit behavior. A run
-qualifies only the host and inputs actually exercised. Do not run these commands or acquire
-tools on a validation path during development.
+qualifies only the host and inputs actually exercised. Local checks need no push and acquire
+no tools.
 
 ### Reusable style action
 
